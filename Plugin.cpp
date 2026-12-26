@@ -9,7 +9,7 @@ const StringArray names { "Onset", "Body", "Thump", "Tail" };
 const Colour accents[] { Colour(0xffffd247), Colour(0xff8276ee), Colour(0xffff6546), Colour(0xff90cf49) };
 String layer(int i) { return "L" + String(i) + "_"; }
 String bank(int i) { return "B" + String(i) + "_"; }
-File library() { return File::getSpecialLocation(File::userApplicationDataDirectory).getChildFile("SKII/Krotoz/Presets"); }
+File library() { return File::getSpecialLocation(File::userApplicationDataDirectory).getChildFile("SKII/Shooter 02/Presets"); }
 
 State::ParameterLayout layout()
 {
@@ -130,7 +130,7 @@ struct Param
 
 struct Engine : AudioProcessor
 {
-    State state{*this,nullptr,"Krotoz",layout()};
+    State state{*this,nullptr,"Shooter02",layout()};
     AudioFormatManager formats;
     std::array<Bank,16> banks;
     std::array<Voice,192> voices;
@@ -262,7 +262,7 @@ struct Engine : AudioProcessor
     }
     void restore(ValueTree t)
     {
-        if(!t.hasType("Krotoz")) return;
+        if(!t.hasType("Shooter02")) return;
         auto tree=defaults.createCopy();
         for(auto row:t)
         {
@@ -418,7 +418,7 @@ struct Engine : AudioProcessor
         for(int ch=0;ch<2;ch++) out.applyGain(ch,0,out.getNumSamples(),output);
         midi.clear();
     }
-    const String getName() const override {return "Krotoz";}
+    const String getName() const override {return "Shooter 02";}
     bool acceptsMidi() const override {return true;}
     bool producesMidi() const override {return false;}
     bool isMidiEffect() const override {return false;}
@@ -975,12 +975,12 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
         panel(876,37,564,199,bg);
         panel(876,236,564,343,card);
         panel(876,579,564,189,bg);
-        text("KROTOZ",14,0,180,37,ink,21);
+        text("SHOOTER 02",14,0,130,37,ink,21);
         centre("S K I I",1352,0,83,37,ink,18);
         int missing=0;
         for(auto& b:e.banks) for(auto& c:b.clips) if(!c->data.getNumSamples()) ++missing;
         text(missing?String(missing)+" missing samples":status.isEmpty()?String(filtered.size())+" SAMPLES":status,
-            129,0,264,37,missing?accents[2]:dim,13);
+            147,0,240,37,missing?accents[2]:dim,13);
         panel(891,48,417,123,dark);
         for(int n=0;n<10;n++)
         {

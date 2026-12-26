@@ -7,12 +7,12 @@ packs = root / "FOLEY-OUT/PACKS"
 real = packs / "KROTOS/Krotos Weapons SFX Library WAV/Real-world Weapons"
 scifi = packs / "KROTOS/Krotos Sci-Fi Weapons SFX Library WAV/SciFi Weapons"
 soundly = packs / "SOUNDLY"
-output = Path(os.environ["APPDATA"]) / "SKII/Krotoz/Presets"
+output = Path(os.environ["APPDATA"]) / "SKII/Shooter 02/Presets"
 
 
 class Patch:
     def __init__(self, title, **values):
-        self.xml = ET.Element("Krotoz", title=title)
+        self.xml = ET.Element("Shooter02", title=title)
         self.values = dict(Master=-7, L2_Synth=0)
         self.values.update(values)
 

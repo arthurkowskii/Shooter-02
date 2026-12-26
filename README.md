@@ -1,10 +1,10 @@
-# Krotoz
+# Shooter 02
 
-Krotoz is a personal four-layer weapon sound design instrument for Windows, built with JUCE as a VST3 plug-in and standalone application. It follows the layering and performance workflow of Krotos Weaponiser (Onset, Body, Thump, Tail, banks, variants, burst fire, charge) without attempting visual or sonic parity. It is not affiliated with Krotos.
+Shooter 02 is a personal four-layer weapon sound design instrument for Windows, built with JUCE as a VST3 plug-in and standalone application. It follows the layering and performance workflow of Krotos Weaponiser (Onset, Body, Thump, Tail, banks, variants, burst fire, charge) without attempting visual or sonic parity. It is not affiliated with Krotos.
 
 The project is a working v0.1.0 prototype used for Arthur's own sound design work. It is not a production-ready or publicly distributable product.
 
-![Krotoz standalone interface](Krotoz.png)
+![Shooter 02 standalone interface](Shooter-02.png)
 
 ## What it does
 
@@ -40,13 +40,13 @@ The plug-in exposes a stereo Master output plus four optional stereo auxiliary b
 
 ### Presets and sample browser
 
-Patches are XML files with the `.krz` extension, stored in `%APPDATA%\SKII\Krotoz\Presets` and loaded into the header preset selector. **SAVE** writes the current patch (parameters, sample paths, IR path, title) there, **REFRESH** reloads the list, **INIT** restores default parameters, and `<` / `>` step through patches. **ADD TO BANK** adds the selected browser sample to the selected bank. Missing sample files are kept in the patch as empty clips so they can be relinked with **... → Relink**.
+Patches are XML files with the `.krz` extension, stored in `%APPDATA%\SKII\Shooter 02\Presets` and loaded into the header preset selector. **SAVE** writes the current patch (parameters, sample paths, IR path, title) there, **REFRESH** reloads the list, **INIT** restores default parameters, and `<` / `>` step through patches. **ADD TO BANK** adds the selected browser sample to the selected bank. Missing sample files are kept in the patch as empty clips so they can be relinked with **... → Relink**.
 
 The left browser scans `Z:\SKII BANKS\FOLEY-OUT\PACKS\KROTOS` recursively when **LIBRARY** is pressed; in that case it also adds flat WAV files from `Z:\SKII BANKS\FOLEY-OUT\PACKS\SOUNDLY` and `Z:\SKII BANKS\FOLEY_SKII`. **FOLDER...** scans another directory recursively. Browse supports name search, path-substring tags, click-to-preview, double-click to add, drag-and-drop onto a bank, and dropping files or folders from Explorer onto the window (or onto the Tail convolution area for an IR). These paths are currently hard-coded for Arthur's `Z:` drive.
 
 ## Factory and Protocol presets
 
-`Presets.py` generates 19 `.krz` presets into `%APPDATA%\SKII\Krotoz\Presets` from locally installed recordings:
+`Presets.py` generates 19 `.krz` presets into `%APPDATA%\SKII\Shooter 02\Presets` from locally installed recordings:
 
 - **Field** (7): AK47, M4, Winchester, Dragunov, MP5, Beretta Stairwell, Pump Action.
 - **SciFi** (2): Arc Handgun, Charged Sniper.
@@ -54,7 +54,7 @@ The left browser scans `Z:\SKII BANKS\FOLEY-OUT\PACKS\KROTOS` recursively when *
 
 ## Personal use and licensing
 
-Krotoz is a personal tool. It does not bundle audio: presets reference local paths under `Z:\SKII BANKS` and the `Presets.py` script expects those libraries to exist. Do not redistribute the Soundly exports, Krotos source libraries, or preset packages referencing them. Soundly is licensed for production use but not for standalone sample redistribution or repackaging. No open-source license has been chosen for this repository; treat it as private and ask before reusing it.
+Shooter 02 is a personal tool. It does not bundle audio: presets reference local paths under `Z:\SKII BANKS` and the `Presets.py` script expects those libraries to exist. Do not redistribute the Soundly exports, Krotos source libraries, or preset packages referencing them. Soundly is licensed for production use but not for standalone sample redistribution or repackaging. No open-source license has been chosen for this repository; treat it as private and ask before reusing it.
 
 ## Building
 
@@ -65,12 +65,12 @@ cmake -S . -B build -G "Visual Studio 17 2022" -A x64
 cmake --build build --config Release --parallel 6
 ```
 
-Artifacts are written under `build\Krotoz_artefacts\Release\`:
+Artifacts are written under `build\Shooter02_artefacts\Release\`:
 
-- `Standalone\Krotoz.exe`
-- `VST3\Krotoz.vst3`
+- `Standalone\Shooter 02.exe`
+- `VST3\Shooter 02.vst3`
 
-For REAPER or another host, copy the `Krotoz.vst3` bundle into a folder that the host scans (this working copy is installed under `%LOCALAPPDATA%\Programs\Common\VST3\Krotoz.vst3`). Only Windows VST3 and Standalone targets are configured; VST2, AU, and AAX are not built.
+For REAPER or another host, copy the `Shooter 02.vst3` bundle into a folder that the host scans (this working copy is installed under `%LOCALAPPDATA%\Programs\Common\VST3\Shooter 02.vst3`). Only Windows VST3 and Standalone targets are configured; VST2, AU, and AAX are not built.
 
 Regenerate presets after the sample libraries are mounted:
 
@@ -78,7 +78,7 @@ Regenerate presets after the sample libraries are mounted:
 py -3.13 Presets.py
 ```
 
-The script edits `%APPDATA%\SKII\Krotoz\Presets` and fails loudly if a sample pattern does not match 1–5 files.
+The script edits `%APPDATA%\SKII\Shooter 02\Presets` and fails loudly if a sample pattern does not match 1–5 files.
 
 ## Verification status and limits
 
