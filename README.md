@@ -72,6 +72,16 @@ Artifacts are written under `build\Shooter02_artefacts\Release\`:
 
 For REAPER or another host, copy the `Shooter 02.vst3` bundle into a folder that the host scans (this working copy is installed under `%LOCALAPPDATA%\Programs\Common\VST3\Shooter 02.vst3`). Only Windows VST3 and Standalone targets are configured; VST2, AU, and AAX are not built.
 
+### Windows installer
+
+With Inno Setup 6 installed and the Release artifacts built, compile `Shooter02.iss`:
+
+```powershell
+& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" Shooter02.iss
+```
+
+The per-user x64 installer is written to `dist\Shooter-02-Setup-0.1.0.exe`. It installs the standalone app and README under `%LOCALAPPDATA%\Programs\Shooter 02`, the VST3 bundle under `%LOCALAPPDATA%\Programs\Common\VST3\Shooter 02.vst3`, and creates Start Menu and optional desktop shortcuts. It bundles no samples or presets. The installer is unsigned.
+
 Regenerate presets after the sample libraries are mounted:
 
 ```powershell
