@@ -1,5 +1,5 @@
 #define MyAppName "Shooter 02"
-#define MyAppVersion "0.1.4"
+#define MyAppVersion "0.1.6"
 #define MyAppPublisher "SKII"
 
 [Setup]
@@ -8,7 +8,7 @@ AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher={#MyAppPublisher}
-VersionInfoVersion=0.1.4.0
+VersionInfoVersion=0.1.6.0
 VersionInfoProductName={#MyAppName}
 VersionInfoCompany={#MyAppPublisher}
 VersionInfoDescription=Shooter 02 installer

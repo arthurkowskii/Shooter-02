@@ -80,6 +80,7 @@ State::ParameterLayout layout()
         range.setSkewForCentre(500);
         p.add(std::make_unique<AudioParameterFloat>(ParameterID(layer(i)+"HighPass",1),names[i]+" High pass Hz",range,0.f));
     }
+    add("TailDuck","Tail ducking dB",0,24,0,0.1f);
     return p;
 }
 
@@ -89,6 +90,19 @@ struct Clip
     AudioBuffer<float> data;
     double rate=0;
     int onset=0;
+    int first=0,last=0,fadeIn=0,fadeOut=0;
+    void setBounds(int a,int b,int in,int out)
+    {
+        int n=data.getNumSamples();
+        if(n>=2)
+        {
+            a=jlimit(0,n-2,a);
+            b=jlimit(a+2,n,b);
+            in=jlimit(0,b-a-1,in);
+            out=jlimit(0,b-a-1-in,out);
+        }
+        first=a; last=b; fadeIn=in; fadeOut=out;
+    }
     std::array<float,4096> peaks{};
 };
 struct Bank
@@ -116,7 +130,7 @@ struct Bank
 struct Voice
 {
     bool active=false;
-    int layer=0,wait=0,age=0,end=0;
+    int layer=0,wait=0,age=0,end=0,first=0,clipIn=0,clipOut=0;
     const Clip* clip=nullptr;
     double pos=0,step=0,phase=0;
     float gain=0,attack=0,fade=0,bend=0,time=1,fm=0,ratio=1;
@@ -131,11 +145,13 @@ struct Voice
             if(pos>=end-1){active=false;return;}
             int k=int(pos);
             float frac=float(pos-k);
-            float a=gain*jmin(1.f,float((end-1-pos)/(fade*step)));
+            float a=fade>0?gain*jmin(1.f,float((end-1-pos)/(fade*step))):gain;
             if(age<attack) a*=age/attack;
+            if(clipIn) a*=jmin(1.f,float((pos-first)/clipIn));
+            if(clipOut) a*=jmin(1.f,float((end-1-pos)/clipOut));
             auto read=[&](int ch){
                 auto v=clip->data.getReadPointer(ch);
-                if(k<1 || k+2>=end) return a*(v[k]+frac*(v[k+1]-v[k]));
+                if(k<=first || k+2>=end) return a*(v[k]+frac*(v[k+1]-v[k]));
                 float slope=0.5f*(v[k+1]-v[k-1]);
                 float next=0.5f*(v[k+2]-v[k]);
                 float diff=v[k+1]-v[k];
@@ -170,7 +186,9 @@ struct Engine : AudioProcessor
     std::array<Voice,192> voices;
     struct Strip { Param mute,solo,gain,pan,delay,drive,filter,send,highPass,synth,hz,sweep,length,fm,ratio; } strips[4];
     struct Player { Param random,mute,solo,level,speed,pitchVar,gainVar,attack,release,bend,bendMs,start,end,trim; } players[16];
-    Param master,rpm,jitter,charge,burst;
+    Param master,rpm,jitter,charge,burst,duck;
+    std::vector<float> tailGain;
+    float reduction=0,duckAttack=0,duckRelease=0;
     Random random;
     double sr=48000, countdown=0;
     int held=-1, cursor=0, repeats=0;
@@ -183,7 +201,8 @@ struct Engine : AudioProcessor
     AudioBuffer<float> wet;
     bool irReady=false;
     std::shared_ptr<Clip> preview;
-    double previewPos=0;
+    Voice previewVoice;
+    std::atomic<int> previewBank{-1};
     CriticalSection filesLock;
     ValueTree defaults;
 
@@ -194,6 +213,7 @@ struct Engine : AudioProcessor
         formats.registerBasicFormats();
         auto p=[&](String id){return Param{state.getRawParameterValue(id)};};
         master=p("Master"); rpm=p("RPM"); jitter=p("Jitter"); charge=p("Charge"); burst=p("Burst");
+        duck=p("TailDuck");
         for(int i=0;i<4;i++)
         {
             auto l=layer(i);
@@ -225,6 +245,7 @@ struct Engine : AudioProcessor
         for(auto& b:banks){ b.remaining=0; b.last=-1; }
         for(auto& row:low) row[0]=row[1]=0;
         for(auto& row:bass) row[0]=row[1]=0;
+        reduction=0;
         held=-1; countdown=0;
         reverb.reset();
     }
@@ -232,6 +253,9 @@ struct Engine : AudioProcessor
     {
         sr=rate;
         wet.setSize(2,jmax(512,block));
+        tailGain.resize(wet.getNumSamples());
+        duckAttack=float(1-std::exp(-1/(0.0015*sr)));
+        duckRelease=float(1-std::exp(-1/(0.140*sr)));
         reverb.prepare({sr,(uint32)wet.getNumSamples(),2});
         reset();
     }
@@ -245,7 +269,8 @@ struct Engine : AudioProcessor
         c->rate=r->sampleRate;
         int n=(int)r->lengthInSamples;
         c->data.setSize(2,n);
-        if(!r->read(&c->data,0,n,0,true,true)){ c->data.setSize(0,0); return c; }
+        c->last=n;
+        if(!r->read(&c->data,0,n,0,true,true)){ c->data.setSize(0,0); c->rate=0; return c; }
         for(int k=0;k<4096;k++)
         {
             int a=int(double(k)*n/4096),b=int(double(k+1)*n/4096);
@@ -257,11 +282,36 @@ struct Engine : AudioProcessor
         c->onset=jmax(0,c->onset-int(c->rate*0.001));
         return c;
     }
-    void audition(std::shared_ptr<Clip> c)
+    void configure(Voice& v,const Clip& c,int index,double speed) const
+    {
+        auto& p=players[index];
+        int len=c.last-c.first;
+        v.clip=&c;
+        v.pos=(p.trim?jmax(c.first,c.onset):c.first)+len*0.01*p.start;
+        v.first=int(v.pos);
+        v.end=c.first+int(len*0.01*p.end);
+        v.step=c.rate/sr*speed;
+        v.attack=float(sr*0.001*p.attack); v.fade=float(sr*0.001*p.release);
+        v.clipIn=c.fadeIn; v.clipOut=c.fadeOut;
+        v.bend=p.bend; v.time=float(sr*0.001*p.bendMs);
+    }
+    void audition(std::shared_ptr<Clip> c,int index=-1)
     {
         const ScopedLock l(getCallbackLock());
         preview.swap(c);
-        previewPos=0;
+        previewVoice={};
+        previewBank=-1;
+        if(!preview || preview->rate<=0) return;
+        previewBank=index;
+        previewVoice.active=true;
+        previewVoice.gain=0.5f;
+        if(index>=0) configure(previewVoice,*preview,index,players[index].speed);
+        else
+        {
+            previewVoice.clip=preview.get();
+            previewVoice.step=preview->rate/sr;
+            previewVoice.end=preview->data.getNumSamples();
+        }
     }
     void replace(int i,Bank b)
     {
@@ -290,10 +340,14 @@ struct Engine : AudioProcessor
         tree.setProperty("ir",ir.isAChildOf(samplesDir())?ir.getRelativePathFrom(samplesDir()):irPath,nullptr);
         for(int i=0;i<16;i++)
         {
-            StringArray paths;
+            StringArray paths,edits;
             for(auto& c:banks[i].clips)
+            {
                 paths.add(c->file.isAChildOf(samplesDir()) ? c->file.getRelativePathFrom(samplesDir()) : c->file.getFullPathName());
+                edits.add(String(c->first)+","+String(c->last)+","+String(c->fadeIn)+","+String(c->fadeOut));
+            }
             tree.setProperty(bank(i),paths.joinIntoString("|"),nullptr);
+            tree.setProperty(bank(i)+"Clips",edits.joinIntoString("|"),nullptr);
         }
         return tree;
     }
@@ -308,14 +362,23 @@ struct Engine : AudioProcessor
         }
         std::array<Bank,16> incoming;
         for(int i=0;i<16;i++)
+        {
+            auto edits=StringArray::fromTokens(t[bank(i)+"Clips"].toString(),"|","");
             for(auto path:StringArray::fromTokens(t[bank(i)].toString(),"|",""))
                 if(path.isNotEmpty() && incoming[i].clips.size()<5)
                 {
-                    incoming[i].clips.push_back(decode(resolveSample(path)));
+                    auto clip=decode(resolveSample(path));
+                    auto fields=StringArray::fromTokens(edits[(int)incoming[i].clips.size()],",","");
+                    if(fields.size()==4 && fields[1].getIntValue()>0)
+                        clip->setBounds(fields[0].getIntValue(),fields[1].getIntValue(),fields[2].getIntValue(),fields[3].getIntValue());
+                    incoming[i].clips.push_back(std::move(clip));
                 }
+        }
         const ScopedLock lock(filesLock);
         const ScopedLock audio(getCallbackLock());
         reset();
+        previewVoice={};
+        previewBank=-1;
         banks.swap(incoming);
         state.replaceState(tree);
         title=t.getProperty("title","Init").toString();
@@ -370,18 +433,15 @@ struct Engine : AudioProcessor
                 int len=c->data.getNumSamples();
                 if(!len || p.start>=p.end) continue;
                 auto& v=allocate(i,wait,vel*Decibels::decibelsToGain(p.level+vary()*p.gainVar));
-                v.clip=c; v.pos=(p.trim?c->onset:0)+len*0.01*p.start; v.end=int(len*0.01*p.end);
-                v.step=c->rate/sr*p.speed*pitch*std::exp2(vary()*p.pitchVar/12.0);
-                v.attack=float(sr*0.001*p.attack); v.fade=float(sr*0.001*p.release);
+                configure(v,*c,j,p.speed*pitch*std::exp2(vary()*p.pitchVar/12.0));
                 if(repeats)
                 {
                     v.gain*=Decibels::decibelsToGain(0.85f*vary()+(i==3?1.2f*drift:0.f));
-                    if(v.attack>0 && v.end>v.pos+1)
+                    if(!c->fadeIn && v.attack>0 && v.end>v.pos+1)
                         v.pos+=random.nextFloat()*jmin(c->rate*0.0006,(v.end-v.pos-1)*0.05);
                     v.attack*=1.f+0.12f*vary();
                     v.fade*=1.f+0.15f*vary();
                 }
-                v.bend=p.bend; v.time=float(sr*0.001*p.bendMs);
             }
         }
     }
@@ -417,6 +477,7 @@ struct Engine : AudioProcessor
         }
         auto it=midi.begin();
         float output=Decibels::decibelsToGain(float(master));
+        float depth=duck;
         auto dst=out.getArrayOfWritePointers();
         for(int base=0;base<out.getNumSamples();)
         {
@@ -442,6 +503,7 @@ struct Engine : AudioProcessor
                 }
                 --countdown;
                 float mix[4][2]{};
+                float key=0;
                 for(auto& v:voices) if(v.active) v.render(mix[v.layer][0],mix[v.layer][1]);
                 for(int i=0;i<4;i++)
                     for(int ch=0;ch<2;ch++)
@@ -458,10 +520,21 @@ struct Engine : AudioProcessor
                         auto& y=low[i][ch];
                         y+=cut[i]*(input-y);
                         float x=(drive[i]?std::tanh(y*drive[i]):y)*gain[i][ch];
+                        if(i==1 || i==2) key=jmax(key,std::abs(x));
+                        if(irReady) wet.addSample(ch,k,x*strips[i].send);
+                        if(i==3)
+                        {
+                            if(ch==0)
+                            {
+                                float target=depth*jmin(1.f,4.f*key);
+                                reduction+=(target-reduction)*(target>reduction?duckAttack:duckRelease);
+                                tailGain[k]=Decibels::decibelsToGain(-reduction);
+                            }
+                            x*=tailGain[k];
+                        }
                         peak[i]=jmax(peak[i],std::abs(x));
                         if(bus[i]>=0) dst[bus[i]+ch][t]=x;
                         dst[ch][t]+=x;
-                        if(irReady) wet.addSample(ch,k,x*strips[i].send);
                     }
             }
             if(irReady)
@@ -472,7 +545,7 @@ struct Engine : AudioProcessor
                 for(int ch=0;ch<2;ch++)
                     for(int k=0;k<count;k++)
                     {
-                        float x=wet.getSample(ch,k)*gain[3][ch];
+                        float x=wet.getSample(ch,k)*gain[3][ch]*tailGain[k];
                         dst[ch][base+k]+=x;
                         if(bus[3]>=0) dst[bus[3]+ch][base+k]+=x;
                     }
@@ -480,13 +553,9 @@ struct Engine : AudioProcessor
             base+=count;
         }
         for(int i=0;i<4;i++) meter[i]=jmax(peak[i],meter[i].load());
-        if(preview && preview->rate>0)
-            for(int t=0;t<out.getNumSamples() && previewPos<preview->data.getNumSamples();t++)
-            {
-                for(int ch=0;ch<2;ch++)
-                    dst[ch][t]+=0.5f*jlimit(-1.f,1.f,preview->data.getSample(ch,int(previewPos)));
-                previewPos+=preview->rate/sr;
-            }
+        for(int t=0;t<out.getNumSamples() && previewVoice.active;t++)
+            previewVoice.render(dst[0][t],dst[1][t]);
+        if(!previewVoice.active && previewBank.load()>=0) previewBank=-1;
         for(int ch=0;ch<2;ch++) out.applyGain(ch,0,out.getNumSamples(),output);
         midi.clear();
     }
@@ -603,6 +672,17 @@ struct ConsoleSkin : LookAndFeel_V4
         {
             g.setColour(down?base.darker():hover?base.brighter(0.2f):base);
             g.fillRoundedRectangle(r,2);
+            if(b.getComponentID()=="preview")
+            {
+                g.setColour(Colours::white.withAlpha(b.isEnabled()?1.f:0.25f));
+                if(b.getToggleState()) g.fillRect(8,6,11,11);
+                else
+                {
+                    Path triangle;
+                    triangle.addTriangle(9,5,9,18,20,11.5f);
+                    g.fillPath(triangle);
+                }
+            }
             return;
         }
         float radius=fire?14.f:2.f;
@@ -678,6 +758,23 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
     bool edit=false;
     RangedAudioParameter* gesture=nullptr;
     int handle=0;
+    int displayed[16]{},clipHandle=-1,dragOrigin=0;
+    TextButton* playButtons[4]{};
+    std::shared_ptr<Clip> draggingClip;
+    Clip& shown(int index)
+    {
+        auto& clips=e.banks[index].clips;
+        return *clips[jlimit(0,int(clips.size())-1,displayed[index])];
+    }
+    void setPoint(Clip& c,int point,int value)
+    {
+        const ScopedLock lock(e.filesLock);
+        const ScopedLock audio(e.getCallbackLock());
+        if(point==0) c.setBounds(jlimit(0,c.last-2,value),c.last,c.fadeIn,c.fadeOut);
+        if(point==1) c.setBounds(c.first,jmax(c.first+2,value),c.fadeIn,c.fadeOut);
+        if(point==2) c.setBounds(c.first,c.last,jmin(value,c.last-c.first-1-c.fadeOut),c.fadeOut);
+        if(point==3) c.setBounds(c.first,c.last,c.fadeIn,value);
+    }
     OwnedArray<Component> widgets;
     OwnedArray<State::SliderAttachment> sliders;
     OwnedArray<State::ButtonAttachment> buttons;
@@ -868,7 +965,11 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
                     auto clip=e.decode(result[0]);
                     if(slot<(int)b.clips.size() && clip->data.getNumSamples())
                     {
+                        auto& old=*b.clips[slot];
+                        if(!old.data.getNumSamples() && old.last>0)
+                            clip->setBounds(old.first,old.last,old.fadeIn,old.fadeOut);
                         b.clips[slot]=std::move(clip);
+                        displayed[index]=slot;
                         e.replace(index,std::move(b));
                     }
                     else status="Cannot relink sample";
@@ -925,7 +1026,7 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
             auto row=new Label({},text);
             widgets.add(row); addAndMakeVisible(row);
             row->setBounds(225,y,990,54);
-            row->setBorderSize(BorderSize<int>(4,16,4,425));
+            row->setBorderSize(BorderSize<int>(4,16,4,505));
             row->setColour(Label::backgroundColourId,card);
             row->setColour(Label::textColourId,colour);
             row->setFont(FontOptions(15));
@@ -946,12 +1047,22 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
                 const ScopedLock lock(e.filesLock);
                 Bank b; b.clips=e.banks[i].clips;
                 if(n>=int(b.clips.size()) || n+step>=int(b.clips.size())) return;
-                if(step) std::swap(b.clips[n],b.clips[n+step]);
-                else b.clips.erase(b.clips.begin()+n);
+                if(step)
+                {
+                    std::swap(b.clips[n],b.clips[n+step]);
+                    if(displayed[i]==n) displayed[i]+=step;
+                    else if(displayed[i]==n+step) displayed[i]=n;
+                }
+                else
+                {
+                    b.clips.erase(b.clips.begin()+n);
+                    if(displayed[i]>n) --displayed[i];
+                }
                 e.audition({});
                 e.replace(i,std::move(b));
             };
-            button("PLAY",797,y+11,66,32,[this,clip]{e.audition(clip);})->setEnabled(ok);
+            button("EDIT",723,y+11,68,32,[this,i,n]{e.audition({});displayed[i]=n;playlist=-1;version=-1;})->setEnabled(ok);
+            button("PLAY",797,y+11,66,32,[this,clip,i]{e.audition(clip,i);})->setEnabled(ok);
             button("UP",869,y+11,49,32,[move]{move(-1);})->setEnabled(n>0);
             button("DOWN",924,y+11,65,32,[move]{move(1);})->setEnabled(n+1<count);
             button(ok?"REPLACE":"RELINK",995,y+11,100,32,[this,i,n]{choose(i,n);});
@@ -963,6 +1074,7 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
     }
     void rebuild()
     {
+        const ScopedLock lock(e.filesLock);
         sliders.clear(); buttons.clear(); widgets.clear();
         button("SAVE",1133,5,57,26,[this]{choose(-1);});
         button("INIT",1074,5,54,26,[this]{e.restore(e.defaults);});
@@ -1020,14 +1132,15 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
             button("S",x+53,414,26,22,{},l+"Solo");
             dial(l+"Send","REVERB",x,444,51,dim,40);
             dial(l+"Pan","PAN",x+52,444,50,dim,40);
-            for(int j=0;j<3;j++)
+            for(int j=0;j<(i==3?4:3);j++)
             {
                 auto fx=new Slider(Slider::LinearHorizontal,Slider::NoTextBox);
-                widgets.add(fx);addAndMakeVisible(fx);fx->setBounds(x+2,505+23*j,98,21);
-                fx->setName(j==2?"HPF":j?"LPF":"DRIVE");
+                widgets.add(fx);addAndMakeVisible(fx);fx->setBounds(x+2,502+19*j,98,18);
+                fx->setName(j==3?"DUCK":j==2?"HPF":j?"LPF":"DRIVE");
+                if(j==3) fx->setTooltip("Tail ducking by Body and Thump / maximum reduction in dB");
                 fx->setColour(Slider::trackColourId,accents[i]);
                 fx->setPopupDisplayEnabled(true,false,this);
-                sliders.add(new State::SliderAttachment(e.state,l+(j==2?"HighPass":j?"Filter":"Drive"),*fx));
+                sliders.add(new State::SliderAttachment(e.state,j==3?String("TailDuck"):l+(j==2?"HighPass":j?"Filter":"Drive"),*fx));
             }
         }
         for(int i=0;i<4;i++)
@@ -1035,18 +1148,73 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
             tab(i,265+122*i,48,129,30);
             int y=80+i*124,j=current*4+i;
             auto k=bank(j);
+            auto& clips=e.banks[j].clips;
+            int count=int(clips.size());
+            displayed[j]=jlimit(0,jmax(0,count-1),displayed[j]);
+            for(int d:{-1,1})
+            {
+                auto arrow=button(d<0?"<":">",d<0?332:395,y+4,23,22,[this,j,count,d]{
+                    e.audition({});
+                    selected=j%4;
+                    displayed[j]=(displayed[j]+count+d)%count;
+                    version=-1;
+                });
+                arrow->setEnabled(count>1);
+                arrow->setTooltip(d<0?"Previous sample":"Next sample");
+            }
+            if(count && shown(j).rate>0)
+            {
+                auto clip=clips[displayed[j]];
+                int values[]{clip->first,clip->fadeIn,clip->fadeOut,clip->last};
+                StringArray titles{"IN","FI","FO","OUT"};
+                StringArray hints{"Start","Fade in","Fade out","End (exclusive)"};
+                for(int n=0;n<4;n++)
+                {
+                    auto field=new Label({},String(values[n]));
+                    widgets.add(field);addAndMakeVisible(field);
+                    field->setBounds(278+n*75,y+92,73,20);
+                    field->setEditable(false,true);
+                    field->setFont(FontOptions(11.5f));
+                    field->setJustificationType(Justification::centred);
+                    field->setColour(Label::backgroundColourId,dark);
+                    field->setColour(Label::textColourId,ink);
+                    field->setTooltip(hints[n]+" in samples. Double-click to enter a value.");
+                    auto prefix=titles[n]+" ";
+                    field->setText(prefix+String(values[n]),dontSendNotification);
+                    field->onEditorShow=[field,n,values]{
+                        auto editor=field->getCurrentTextEditor();
+                        editor->setInputRestrictions(8,"0123456789");
+                        editor->setText(String(values[n]),false);editor->selectAll();
+                    };
+                    field->onTextChange=[this,field,clip,n,j]{
+                        auto value=field->getText();
+                        if(value.isNotEmpty() && value.containsOnly("0123456789"))
+                            setPoint(*clip,n==0?0:n==3?1:n+1,value.getIntValue());
+                        selected=j%4;version=-1;
+                    };
+                }
+            }
             button("+",523,y+4,25,22,[this,j]{choose(j);});
             button("...",551,y+4,27,22,[this,j]{selected=j%4;playlist=j;version=-1;});
             button("TRIM",592,y+93,63,22,{},k+"Trim");
             button("RND",714,y+93,63,22,{},k+"Random");
             button("M",831,y+28,25,23,{},k+"Mute");
             button("S",831,y+56,25,23,{},k+"Solo");
+            auto play=playButtons[i]=button("",831,y+92,25,23,[this,j]{
+                const ScopedLock l(e.filesLock);
+                auto& list=e.banks[j].clips;
+                if(e.previewBank.load()==j) e.audition({});
+                else if(displayed[j]<int(list.size())) e.audition(list[displayed[j]],j);
+            });
+            play->setComponentID("preview");
+            play->setTooltip("Play / stop displayed sample");
+            play->setEnabled(count && shown(j).rate>0);
             dial(k+"Speed","SPEED",582,y+3,84,colour,72);
             dial(k+"Level","LEVEL",704,y+3,84,colour,72);
         }
         button(edit?(current==3?"REVERB":"SYNTH"):"CHANNEL",766,48,96,26,[this]{edit=!edit;version=-1;});
         StringArray keys{"PitchVar","GainVar","Start","End","Attack","Release","Bend","BendMs"};
-        StringArray labels{"VAR st","VAR dB","IN %","OUT %","ATT ms","FADE ms","BEND st","TIME ms"};
+        StringArray labels{"VAR st","VAR dB","IN %","OUT %","FADE IN","FADE OUT","BEND st","TIME ms"};
         for(int n=0;n<8;n++) dial(bank(current*4+selected)+keys[n],labels[n],885+68*n,617,68,colour,60);
         auto l=layer(current);
         if(edit)
@@ -1079,7 +1247,11 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
             const ScopedLock l(e.filesLock);
             version=e.revision; refresh(); rebuild();
         }
-        for(int i=0;i<4;i++) levels[i]=jmax(levels[i]*0.89f,e.meter[i].exchange(0));
+        for(int i=0;i<4;i++)
+        {
+            levels[i]=jmax(levels[i]*0.89f,e.meter[i].exchange(0));
+            playButtons[i]->setToggleState(e.previewBank.load()==current*4+i,dontSendNotification);
+        }
         repaint();
     }
     void paint(Graphics& g) override
@@ -1142,12 +1314,14 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
             for(int j=4*i;j<4*i+4;j++)
                 if(!e.banks[j].clips.empty())
                 {
-                    auto& sample=*e.banks[j].clips.front();
+                    auto& sample=shown(j);
                     auto& p=e.players[j];
                     if(sample.rate>0 && sample.data.getNumSamples() && !p.mute)
                     {
-                        float from=p.start*0.01f+(p.trim?float(sample.onset)/sample.data.getNumSamples():0.f);
-                        float length=p.end*0.01f-from;
+                        Voice v;
+                        e.configure(v,sample,j,p.speed);
+                        float from=float(v.pos/sample.data.getNumSamples());
+                        float length=float(v.end)/sample.data.getNumSamples()-from;
                         if(length<=0) continue;
                         double width=400000.0*sample.data.getNumSamples()*length/sample.rate/p.speed/scale;
                         int w=jmin(1299-x,jmax(1,int(width)));
@@ -1169,20 +1343,29 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
             auto accent=accents[current];
             g.setColour(bg);g.fillRect(262,y,612,122);
             if(selected==i){g.setColour(accent);g.fillRect(262,y,3,122);}
-            text("BANK "+String(i+1)+"  ("+String((int)b.clips.size())+")",277,y+3,84,23,selected==i?accent:dim,12);
+            text("BANK "+String(i+1),277,y+3,54,23,selected==i?accent:dim,12);
+            int j=current*4+i;
+            int count=int(b.clips.size());
+            centre(String(count?jmin(count,displayed[j]+1):0)+"/"+String(count),355,y+3,40,23,ink,12);
             panel(277,y+30,300,83,Colour(0xff20242c));
             if(b.clips.empty()) centre("DRAG AND DROP SAMPLES HERE",277,y+30,300,83,dim,12);
             else
             {
-                auto& sample=*b.clips.front();
-                text(sample.file.getFileName(),359,y+3,160,23,sample.rate?ink:accents[2],12);
-                wave(sample,278,y+71,298,38,accent);
-                auto& p=e.players[current*4+i];
+                auto& sample=shown(j);
+                text(sample.file.getFileName(),422,y+3,98,23,sample.rate?ink:accents[2],12);
+                if(!sample.data.getNumSamples()) continue;
+                wave(sample,278,y+61,298,27,accent);
+                auto px=[&](int n){return 278+roundToInt(297.0*n/sample.data.getNumSamples());};
+                int left=px(sample.first),right=px(sample.last);
+                int fi=px(sample.first+sample.fadeIn),fo=px(sample.last-sample.fadeOut);
                 g.setColour(bg.withAlpha(0.82f));
-                int left=int(p.start*2.98f),right=int(p.end*2.98f);
-                g.fillRect(278,y+31,left,81);
-                g.fillRect(278+right,y+31,298-right,81);
-                g.setColour(ink);g.fillRect(278+left,y+31,2,81);g.fillRect(276+right,y+31,2,81);
+                g.fillRect(278,y+31,left-278,60);
+                g.fillRect(right,y+31,576-right,60);
+                g.setColour(ink);
+                g.drawLine(float(left),y+87.f,float(fi),y+36.f,1.5f);
+                g.drawLine(float(right),y+87.f,float(fo),y+36.f,1.5f);
+                for(int x:{fi,fo}) g.fillEllipse(x-4.f,y+32.f,8,8);
+                for(int x:{left,right}) g.fillRect(x-4,y+83,8,8);
             }
         }
         g.setColour(dark);g.fillRect(1349,302,12,103);
@@ -1196,10 +1379,11 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
         if(b.clips.empty()) centre("Select a waveform to edit its bank",900,703,516,48,dim,13);
         else
         {
-            auto& clip=*b.clips.front();
-            float start=player.start/100.f;
-            if(player.trim && clip.data.getNumSamples()) start+=float(clip.onset)/clip.data.getNumSamples();
-            float end=player.end/100.f;
+            auto& clip=shown(slot);
+            Voice v;
+            e.configure(v,clip,slot,player.speed);
+            int len=jmax(1,clip.data.getNumSamples());
+            float start=float(v.pos/len),end=float(v.end)/len;
             if(end>start && clip.rate>0)
             {
                 wave(clip,904,727,508,21,accents[current].withAlpha(0.65f),start,end);
@@ -1210,6 +1394,8 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
                 {
                     float t=k/508.f;
                     float gain=jmin(1.f,a>0?t/a:1.f,(1.f-t)/r);
+                    if(clip.fadeIn) gain*=jmin(1.f,t*(v.end-v.first)/clip.fadeIn);
+                    if(clip.fadeOut) gain*=jmin(1.f,(1-t)*(v.end-v.first)/clip.fadeOut);
                     if(!k) env.startNewSubPath(904,746-38*gain);
                     else env.lineTo(904.f+k,746-38*gain);
                 }
@@ -1252,16 +1438,31 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
         {
             selected=(m.y-80)/124;version=-1;
             int j=current*4+selected;
-            if(m.x>=274 && m.x<=581 && (m.y-80)%124>=30)
+            const ScopedLock lock(e.filesLock);
+            int y=(m.y-80)%124;
+            auto& clips=e.banks[j].clips;
+            if(m.x>=273 && m.x<=581 && y>=30 && y<=91 && displayed[j]<int(clips.size()))
             {
-                float x=(m.x-278)/2.98f;
-                auto& p=e.players[j];
-                if(jmin(std::abs(x-p.start),std::abs(x-p.end))<=4)
+                auto clip=clips[displayed[j]];
+                int len=clip->data.getNumSamples();
+                if(!len) return;
+                bool fade=y<=48;
+                int a=clip->first+(fade?clip->fadeIn:0);
+                int b=clip->last-(fade?clip->fadeOut:0);
+                double x=(m.x-278)*(len/297.0);
+                if((fade || y>=74) && jmin(std::abs(x-a),std::abs(x-b))<=len*0.04)
                 {
-                    handle=std::abs(x-p.start)<std::abs(x-p.end)?1:2;
-                    gesture=e.state.getParameter(bank(j)+(handle==1?"Start":"End"));
-                    gesture->beginChangeGesture();
+                    bool right=std::abs(x-a)>std::abs(x-b);
+                    draggingClip=clip;
+                    clipHandle=(fade?2:0)+(right?1:0);
+                    dragOrigin=right?b:a;
+                    if(m.getNumberOfClicks()>1)
+                    {
+                        setPoint(*clip,clipHandle,clipHandle==1?len:0);
+                        draggingClip.reset();
+                    }
                 }
+                else e.audition(clip,j);
             }
         }
         else if(!edit && current<3 && m.y>=629 && m.y<=740 && m.x>=424 && m.x<=765)
@@ -1274,12 +1475,17 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
     void mouseDrag(const MouseEvent& m) override
     {
         if(drag>=0) e.state.getParameter(layer(drag)+"Delay")->setValueNotifyingHost(jlimit(0.f,1.f,(m.x-899)*scale/800000.f));
+        if(draggingClip)
+        {
+            auto& c=*draggingClip;
+            double step=m.mods.isShiftDown()?1.0:c.data.getNumSamples()/297.0;
+            int x=dragOrigin+roundToInt(m.getDistanceFromDragStartX()*step);
+            setPoint(c,clipHandle,clipHandle==2?x-c.first:clipHandle==3?c.last-x:x);
+            repaint();
+        }
         if(gesture)
         {
-            auto& p=e.players[current*4+selected];
-            float x=(m.x-278)/298.f;
-            if(handle==1) x=jmin(x,p.end*0.01f-0.0001f);
-            if(handle==2) x=jmax(x,p.start*0.01f+0.0001f);
+            float x=0;
             if(handle==3) x=(734-m.y)/99.f;
             if(handle==4) x=((m.x-602)*7000.f/160.f-10.f)/2990.f;
             gesture->setValueNotifyingHost(jlimit(0.f,1.f,x));
@@ -1287,6 +1493,7 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
     }
     void mouseUp(const MouseEvent&) override
     {
+        if(draggingClip){draggingClip.reset();version=-1;}
         if(drag>=0) e.state.getParameter(layer(drag)+"Delay")->endChangeGesture();
         if(gesture){gesture->endChangeGesture();gesture=nullptr;}
         drag=-1;
