@@ -1,0 +1,1193 @@
+#include <juce_audio_utils/juce_audio_utils.h>
+#include <juce_dsp/juce_dsp.h>
+#include <array>
+#include <cmath>
+using namespace juce;
+using State = AudioProcessorValueTreeState;
+constexpr int layers = 4;
+const StringArray names { "Onset", "Body", "Thump", "Tail" };
+const Colour accents[] { Colour(0xffffd247), Colour(0xff8276ee), Colour(0xffff6546), Colour(0xff90cf49) };
+String layer(int i) { return "L" + String(i) + "_"; }
+String bank(int i) { return "B" + String(i) + "_"; }
+File library() { return File::getSpecialLocation(File::userApplicationDataDirectory).getChildFile("SKII/Krotoz/Presets"); }
+
+State::ParameterLayout layout()
+{
+    State::ParameterLayout p;
+    auto add = [&](String id, String label, float lo, float hi, float def, float step = 0.01f)
+    {
+        p.add(std::make_unique<AudioParameterFloat>(ParameterID(id,1),label,NormalisableRange<float>(lo,hi,step),def));
+    };
+    auto flag = [&](String id, String label)
+    {
+        p.add(std::make_unique<AudioParameterBool>(ParameterID(id,1),label,false));
+    };
+    add("Master","Master dB",-60,6,-6);
+    add("RPM","Rate RPM",60,1800,600,1);
+    add("Jitter","Timing variation ms",0,100,0);
+    add("Charge","Charge ms",0,3000,0,1);
+    flag("Burst","Burst");
+    for (int i=0;i<4;i++)
+    {
+        auto l=layer(i), n=names[i]+" ";
+        flag(l+"Mute",n+"Mute");
+        flag(l+"Solo",n+"Solo");
+        add(l+"Gain",n+"dB",-60,6,0);
+        add(l+"Pan",n+"Pan",-1,1,0);
+        add(l+"Delay",n+"Offset ms",0,2000,0,0.1f);
+        add(l+"Drive",n+"Drive",0,20,0);
+        add(l+"Filter",n+"Low pass Hz",80,22000,22000,1);
+        add(l+"Send",n+"Reverb send",0,1,0);
+        if(i<3)
+        {
+            add(l+"Synth",n+"Synth level",0,1,i==2?0.35f:0);
+            add(l+"Hz",n+"Frequency",20,3000,i==2?58:320,1);
+            add(l+"Sweep",n+"Pitch sweep st",-48,48,i==2?24:0);
+            add(l+"Length",n+"Decay ms",10,3000,180,1);
+            add(l+"FM",n+"FM depth",0,15,0);
+            add(l+"Ratio",n+"FM ratio",0.1f,12,2);
+        }
+        for(int j=0;j<4;j++)
+        {
+            auto b=bank(i*4+j), t=n+String(j+1)+" ";
+            for(auto key:{"Random","Mute","Solo","Trim"}) flag(b+key,t+key);
+            add(b+"Level",t+"Level dB",-60,6,0);
+            add(b+"Speed",t+"Speed",0.125f,4,1,0.001f);
+            add(b+"PitchVar",t+"Pitch variation st",0,12,0);
+            add(b+"GainVar",t+"Level variation dB",0,18,0);
+            add(b+"Attack",t+"Attack ms",0,1000,0,0.1f);
+            add(b+"Release",t+"Fade ms",1,3000,6,1);
+            add(b+"Bend",t+"Pitch envelope st",-36,36,0);
+            add(b+"BendMs",t+"Pitch time ms",1,2000,100,1);
+            add(b+"Start",t+"Start %",0,100,0,0.001f);
+            add(b+"End",t+"End %",0,100,100,0.001f);
+        }
+    }
+    return p;
+}
+
+struct Clip
+{
+    File file;
+    AudioBuffer<float> data;
+    double rate=0;
+    int onset=0;
+    std::array<float,4096> peaks{};
+};
+struct Bank
+{
+    std::vector<std::shared_ptr<Clip>> clips;
+    int next=0;
+};
+struct Voice
+{
+    bool active=false;
+    int layer=0,wait=0,age=0,end=0;
+    const Clip* clip=nullptr;
+    double pos=0,step=0,phase=0;
+    float gain=0,attack=0,fade=0,bend=0,time=1,fm=0,ratio=1;
+    void render(float& left,float& right)
+    {
+        if(wait>0){ --wait; return; }
+        double delta=step;
+        if(bend!=0 && age<time)
+            delta*=std::exp2(bend*(1-age/time)/12.0);
+        if(clip)
+        {
+            if(pos>=end-1){active=false;return;}
+            int k=int(pos);
+            float frac=float(pos-k);
+            float a=gain*jmin(1.f,float((end-1-pos)/(fade*step)));
+            if(age<attack) a*=age/attack;
+            auto read=[&](int ch){
+                auto v=clip->data.getReadPointer(ch);
+                if(k<1 || k+2>=end) return a*(v[k]+frac*(v[k+1]-v[k]));
+                float slope=0.5f*(v[k+1]-v[k-1]);
+                float next=0.5f*(v[k+2]-v[k]);
+                float diff=v[k+1]-v[k];
+                return a*(v[k]+frac*(slope+frac*(3*diff-2*slope-next+frac*(slope+next-2*diff))));
+            };
+            left+=read(0);
+            right+=read(clip->data.getNumChannels()-1);
+            pos+=delta;
+        }
+        else
+        {
+            float x=float(std::sin(phase+fm*std::sin(phase*ratio)))*gain*std::exp(-7.f*age/end);
+            left+=x; right+=x;
+            phase+=jmin(3.1,delta);
+            if(age+1>=end) active=false;
+        }
+        ++age;
+    }
+};
+
+struct Param
+{
+    std::atomic<float>* value=nullptr;
+    operator float() const { return value->load(); }
+};
+
+struct Engine : AudioProcessor
+{
+    State state{*this,nullptr,"Krotoz",layout()};
+    AudioFormatManager formats;
+    std::array<Bank,16> banks;
+    std::array<Voice,192> voices;
+    struct Strip { Param mute,solo,gain,pan,delay,drive,filter,send,synth,hz,sweep,length,fm,ratio; } strips[4];
+    struct Player { Param random,mute,solo,level,speed,pitchVar,gainVar,attack,release,bend,bendMs,start,end,trim; } players[16];
+    Param master,rpm,jitter,charge,burst;
+    Random random;
+    double sr=48000, countdown=0;
+    int held=-1, cursor=0;
+    float velocity=1, low[4][2]{};
+    std::atomic<int> manual{0},revision{0};
+    std::atomic<bool> pressed{false};
+    std::atomic<float> meter[4]{};
+    String title="Init", irPath;
+    dsp::Convolution reverb;
+    AudioBuffer<float> wet;
+    bool irReady=false;
+    std::shared_ptr<Clip> preview;
+    double previewPos=0;
+    CriticalSection filesLock;
+    ValueTree defaults;
+
+    Engine() : AudioProcessor(BusesProperties().withOutput("Master",AudioChannelSet::stereo(),true)
+        .withOutput("Onset",AudioChannelSet::stereo(),false).withOutput("Body",AudioChannelSet::stereo(),false)
+        .withOutput("Thump",AudioChannelSet::stereo(),false).withOutput("Tail",AudioChannelSet::stereo(),false))
+    {
+        formats.registerBasicFormats();
+        auto p=[&](String id){return Param{state.getRawParameterValue(id)};};
+        master=p("Master"); rpm=p("RPM"); jitter=p("Jitter"); charge=p("Charge"); burst=p("Burst");
+        for(int i=0;i<4;i++)
+        {
+            auto l=layer(i);
+            auto& s=strips[i];
+            s={p(l+"Mute"),p(l+"Solo"),p(l+"Gain"),p(l+"Pan"),p(l+"Delay"),p(l+"Drive"),p(l+"Filter"),p(l+"Send")};
+            if(i<3)
+            {
+                s.synth=p(l+"Synth"); s.hz=p(l+"Hz"); s.sweep=p(l+"Sweep");
+                s.length=p(l+"Length"); s.fm=p(l+"FM"); s.ratio=p(l+"Ratio");
+            }
+        }
+        for(int i=0;i<16;i++)
+        {
+            auto b=bank(i);
+            players[i]={p(b+"Random"),p(b+"Mute"),p(b+"Solo"),p(b+"Level"),p(b+"Speed"),p(b+"PitchVar"),
+                p(b+"GainVar"),p(b+"Attack"),p(b+"Release"),p(b+"Bend"),p(b+"BendMs"),p(b+"Start"),p(b+"End"),p(b+"Trim")};
+        }
+        defaults=state.copyState();
+    }
+    bool isBusesLayoutSupported(const BusesLayout& b) const override
+    {
+        if(b.getMainOutputChannelSet()!=AudioChannelSet::stereo()) return false;
+        for(auto& set:b.outputBuses) if(!set.isDisabled() && set!=AudioChannelSet::stereo()) return false;
+        return true;
+    }
+    void reset() override
+    {
+        for(auto& v:voices) v.active=false;
+        for(auto& b:banks) b.next=0;
+        for(auto& row:low) row[0]=row[1]=0;
+        held=-1; countdown=0;
+        reverb.reset();
+    }
+    void prepareToPlay(double rate,int block) override
+    {
+        sr=rate;
+        wet.setSize(2,jmax(512,block));
+        reverb.prepare({sr,(uint32)wet.getNumSamples(),2});
+        reset();
+    }
+    void releaseResources() override {}
+    std::shared_ptr<Clip> decode(const File& file)
+    {
+        auto c=std::make_shared<Clip>();
+        c->file=file;
+        std::unique_ptr<AudioFormatReader> r(formats.createReaderFor(file));
+        if(!r || r->sampleRate<=0 || r->lengthInSamples<2 || r->lengthInSamples>24000000) return c;
+        c->rate=r->sampleRate;
+        int n=(int)r->lengthInSamples;
+        c->data.setSize(2,n);
+        if(!r->read(&c->data,0,n,0,true,true)){ c->data.setSize(0,0); return c; }
+        for(int k=0;k<4096;k++)
+        {
+            int a=int(double(k)*n/4096),b=int(double(k+1)*n/4096);
+            c->peaks[k]=c->data.getMagnitude(a,b-a);
+        }
+        float threshold=*std::max_element(c->peaks.begin(),c->peaks.end())*0.08f;
+        while(c->onset<n-1 && std::abs(c->data.getSample(0,c->onset))<threshold
+            && std::abs(c->data.getSample(1,c->onset))<threshold) ++c->onset;
+        c->onset=jmax(0,c->onset-int(c->rate*0.001));
+        return c;
+    }
+    void audition(std::shared_ptr<Clip> c)
+    {
+        const ScopedLock l(getCallbackLock());
+        preview.swap(c);
+        previewPos=0;
+    }
+    void replace(int i,Bank b)
+    {
+        const ScopedLock lock(filesLock);
+        const ScopedLock audio(getCallbackLock());
+        for(auto& v:voices) if(v.layer==i/4 && v.clip) v.active=false;
+        std::swap(banks[i],b);
+        ++revision;
+    }
+    void setIR(String path)
+    {
+        const ScopedLock lock(filesLock);
+        File f(path);
+        const ScopedLock audio(getCallbackLock());
+        irPath=path;
+        irReady=f.existsAsFile();
+        if(irReady) reverb.loadImpulseResponse(f,dsp::Convolution::Stereo::yes,dsp::Convolution::Trim::yes,0);
+        ++revision;
+    }
+    ValueTree snapshot()
+    {
+        const ScopedLock lock(filesLock);
+        auto tree=state.copyState();
+        tree.setProperty("title",title,nullptr);
+        tree.setProperty("ir",irPath,nullptr);
+        for(int i=0;i<16;i++)
+        {
+            StringArray paths;
+            for(auto& c:banks[i].clips) paths.add(c->file.getFullPathName());
+            tree.setProperty(bank(i),paths.joinIntoString("|"),nullptr);
+        }
+        return tree;
+    }
+    void restore(ValueTree t)
+    {
+        if(!t.hasType("Krotoz")) return;
+        auto tree=defaults.createCopy();
+        for(auto row:t)
+        {
+            auto dest=tree.getChildWithProperty("id",row["id"]);
+            if(dest.isValid()) dest.setProperty("value",row["value"],nullptr);
+        }
+        std::array<Bank,16> incoming;
+        for(int i=0;i<16;i++)
+            for(auto path:StringArray::fromTokens(t[bank(i)].toString(),"|",""))
+                if(File::isAbsolutePath(path) && incoming[i].clips.size()<5)
+                    incoming[i].clips.push_back(decode(File(path)));
+        const ScopedLock lock(filesLock);
+        const ScopedLock audio(getCallbackLock());
+        reset();
+        banks.swap(incoming);
+        state.replaceState(tree);
+        title=t.getProperty("title","Init").toString();
+        setIR(t["ir"].toString());
+    }
+    void getStateInformation(MemoryBlock& out) override { copyXmlToBinary(*snapshot().createXml(),out); }
+    void setStateInformation(const void* ptr,int size) override
+    {
+        if(auto xml=getXmlFromBinary(ptr,size)) restore(ValueTree::fromXml(*xml));
+    }
+    Voice& allocate(int i,int wait,float gain)
+    {
+        for(size_t n=0;n<voices.size() && voices[cursor].active;n++) cursor=(cursor+1)%voices.size();
+        auto& v=voices[cursor];
+        cursor=(cursor+1)%voices.size();
+        v={}; v.active=true; v.layer=i; v.wait=wait; v.gain=gain;
+        return v;
+    }
+    void trigger(int note,float vel)
+    {
+        auto vary=[&](){return random.nextFloat()*2-1;};
+        for(int i=0;i<4;i++)
+        {
+            if(note!=60 && note!=61+i) continue;
+            auto& s=strips[i];
+            int wait=int(sr*0.001*jmax(0.f,s.delay+(i && note==60?float(charge):0.f)+vary()*jitter));
+            bool solo=false;
+            for(int j=i*4;j<i*4+4;j++) solo|=players[j].solo>0;
+            if(!solo && i<3 && s.synth>0)
+            {
+                auto& v=allocate(i,wait,vel*s.synth);
+                v.step=MathConstants<double>::twoPi*s.hz/sr;
+                v.end=int(sr*0.001*s.length);
+                v.bend=s.sweep; v.time=v.end*0.55f; v.fm=s.fm; v.ratio=s.ratio;
+            }
+            for(int j=i*4;j<i*4+4;j++)
+            {
+                auto& b=banks[j]; auto& p=players[j];
+                int n=(int)b.clips.size();
+                if(!n || p.mute || (solo && !p.solo)) continue;
+                int index=p.random?random.nextInt(n):b.next;
+                b.next=(index+1)%n;
+                auto c=b.clips[index].get();
+                int len=c->data.getNumSamples();
+                if(!len || p.start>=p.end) continue;
+                auto& v=allocate(i,wait,vel*Decibels::decibelsToGain(p.level+vary()*p.gainVar));
+                v.clip=c; v.pos=(p.trim?c->onset:0)+len*0.01*p.start; v.end=int(len*0.01*p.end);
+                v.step=c->rate/sr*p.speed*std::exp2(vary()*p.pitchVar/12.0);
+                v.attack=float(sr*0.001*p.attack); v.fade=float(sr*0.001*p.release);
+                v.bend=p.bend; v.time=float(sr*0.001*p.bendMs);
+            }
+        }
+    }
+    void event(int note,float vel)
+    {
+        if(note<60 || note>64) return;
+        if(vel<=0){ if(note==held) held=-1; return; }
+        trigger(note,vel);
+        held=burst?note:-1; velocity=vel; countdown=sr*60/rpm;
+    }
+    void processBlock(AudioBuffer<float>& out,MidiBuffer& midi) override
+    {
+        ScopedNoDenormals clean;
+        out.clear();
+        int hit=manual.exchange(0);
+        if(hit&1) event(60,1.f);
+        if((hit&2) && !pressed) event(60,0);
+        float gain[4][2],drive[4],cut[4],peak[4]{};
+        int bus[4];
+        bool solo=false;
+        for(auto& s:strips) solo|=s.solo>0;
+        for(int i=0;i<4;i++)
+        {
+            auto& s=strips[i];
+            float g=s.mute || (solo&&!s.solo)?0.f:Decibels::decibelsToGain(float(s.gain));
+            gain[i][0]=g*jmin(1.f,1.f-s.pan); gain[i][1]=g*jmin(1.f,1.f+s.pan);
+            cut[i]=s.filter>=22000?1.f:float(1-std::exp(-6.2831853*s.filter/sr));
+            drive[i]=s.drive>0?Decibels::decibelsToGain(float(s.drive)):0;
+            bus[i]=getChannelCountOfBus(false,i+1)==2?getChannelIndexInProcessBlockBuffer(false,i+1,0):-1;
+        }
+        auto it=midi.begin();
+        float output=Decibels::decibelsToGain(float(master));
+        auto dst=out.getArrayOfWritePointers();
+        for(int base=0;base<out.getNumSamples();)
+        {
+            int count=jmin(wet.getNumSamples(),out.getNumSamples()-base);
+            wet.clear();
+            for(int k=0;k<count;k++)
+            {
+                int t=base+k;
+                while(it!=midi.end() && (*it).samplePosition<=t)
+                {
+                    auto m=*it; ++it;
+                    if(m.numBytes<3) continue;
+                    int type=m.data[0]&240;
+                    if(type==144 || type==128) event(m.data[1],type==144?m.data[2]/127.f:0);
+                    if(type==176 && (m.data[1]==123 || m.data[1]==120)) reset();
+                }
+                if(!burst) held=-1;
+                if(held>=0 && countdown<=0){trigger(held,velocity);countdown+=sr*60/rpm;}
+                --countdown;
+                float mix[4][2]{};
+                for(auto& v:voices) if(v.active) v.render(mix[v.layer][0],mix[v.layer][1]);
+                for(int i=0;i<4;i++)
+                    for(int ch=0;ch<2;ch++)
+                    {
+                        auto& y=low[i][ch];
+                        y+=cut[i]*(mix[i][ch]-y);
+                        float x=(drive[i]?std::tanh(y*drive[i]):y)*gain[i][ch];
+                        peak[i]=jmax(peak[i],std::abs(x));
+                        if(bus[i]>=0) dst[bus[i]+ch][t]=x;
+                        dst[ch][t]+=x;
+                        if(irReady) wet.addSample(ch,k,x*strips[i].send);
+                    }
+            }
+            if(irReady)
+            {
+                auto block=dsp::AudioBlock<float>(wet).getSubBlock(0,count);
+                dsp::ProcessContextReplacing<float> context(block);
+                reverb.process(context);
+                for(int ch=0;ch<2;ch++)
+                    for(int k=0;k<count;k++)
+                    {
+                        float x=wet.getSample(ch,k)*gain[3][ch];
+                        dst[ch][base+k]+=x;
+                        if(bus[3]>=0) dst[bus[3]+ch][base+k]+=x;
+                    }
+            }
+            base+=count;
+        }
+        for(int i=0;i<4;i++) meter[i]=jmax(peak[i],meter[i].load());
+        if(preview && preview->rate>0)
+            for(int t=0;t<out.getNumSamples() && previewPos<preview->data.getNumSamples();t++)
+            {
+                for(int ch=0;ch<2;ch++)
+                    dst[ch][t]+=0.5f*jlimit(-1.f,1.f,preview->data.getSample(ch,int(previewPos)));
+                previewPos+=preview->rate/sr;
+            }
+        for(int ch=0;ch<2;ch++) out.applyGain(ch,0,out.getNumSamples(),output);
+        midi.clear();
+    }
+    const String getName() const override {return "Krotoz";}
+    bool acceptsMidi() const override {return true;}
+    bool producesMidi() const override {return false;}
+    bool isMidiEffect() const override {return false;}
+    double getTailLengthSeconds() const override {return 12;}
+    int getNumPrograms() override {return 1;}
+    int getCurrentProgram() override {return 0;}
+    void setCurrentProgram(int) override {}
+    const String getProgramName(int) override {return "Current";}
+    void changeProgramName(int,const String&) override {}
+    bool hasEditor() const override {return true;}
+    AudioProcessorEditor* createEditor() override;
+};
+AudioProcessor* JUCE_CALLTYPE createPluginFilter(){return new Engine;}
+
+struct Preview : FilePreviewComponent
+{
+    Engine& engine;
+    TextButton play{"PREVIEW"},stop{"STOP"};
+    File file;
+    Preview(Engine& owner):engine(owner)
+    {
+        setSize(140,310);
+        addAndMakeVisible(play); addAndMakeVisible(stop);
+        play.setBounds(12,80,116,32); stop.setBounds(12,118,116,32);
+        play.onClick=[this]{ if(file.existsAsFile()) engine.audition(engine.decode(file)); };
+        stop.onClick=[this]{engine.audition({});};
+    }
+    void selectedFileChanged(const File& f) override { file=f; engine.audition({}); }
+};
+
+String renderPatch(ValueTree patch,File folder,bool stems,int takes,double rate)
+{
+    Engine engine;
+    engine.restore(patch);
+    for(auto& b:engine.banks)
+        for(auto& c:b.clips)
+            if(!c->data.getNumSamples()) return "Export stopped: missing audio";
+    if(stems) for(int i=1;i<=4;i++) engine.getBus(false,i)->enable(true);
+    int channels=stems?10:2;
+    if(engine.getTotalNumOutputChannels()!=channels) return "Cannot enable outputs";
+    engine.prepareToPlay(rate,512);
+    auto options=AudioFormatWriterOptions().withSampleRate(rate).withBitsPerSample(32).withNumChannels(2);
+    for(int n=0;n<takes;n++)
+    {
+        std::vector<std::unique_ptr<AudioFormatWriter>> writers;
+        auto base=File::createLegalFileName(engine.title)+" "+String(n+1).paddedLeft('0',2);
+        for(int i=0;i<channels/2;i++)
+        {
+            auto path=folder.getNonexistentChildFile(base+" "+(i?names[i-1]:String("Mix")),".wav");
+            std::unique_ptr<OutputStream> stream=path.createOutputStream();
+            if(!stream) return "Cannot write "+path.getFileName();
+            auto writer=WavAudioFormat().createWriterFor(stream,options);
+            if(!writer) return "Cannot create WAV";
+            writers.push_back(std::move(writer));
+        }
+        AudioBuffer<float> buffer(channels,512);
+        MidiBuffer midi;
+        midi.addEvent(MidiMessage::noteOn(1,60,1.f),0);
+        double last=0;
+        int release=int(rate*0.5);
+        for(int t=0;t<rate*120;t+=512)
+        {
+            if(t<=release && t+512>release) midi.addEvent(MidiMessage::noteOff(1,60),release-t);
+            engine.processBlock(buffer,midi);
+            for(int i=0;i<channels/2;i++)
+                if(!writers[i]->writeFromFloatArrays(buffer.getArrayOfReadPointers()+i*2,2,512)) return "WAV write failed";
+            if(buffer.getMagnitude(0,512)>0.00001f) last=t;
+            if(t>release && t-last>rate*0.5 &&
+               std::none_of(engine.voices.begin(),engine.voices.end(),[](auto& v){return v.active;})) break;
+            if(t+512>=rate*120) return "Export stopped at 120 seconds";
+        }
+        engine.reverb.reset();
+    }
+    return "Exported "+String(takes)+" take(s) to "+folder.getFileName();
+}
+
+struct ConsoleSkin : LookAndFeel_V4
+{
+    const Colour edge{0xff181b22},light{0xffedf0f6},muted{0xffbac1ce};
+    ConsoleSkin()
+    {
+        setColour(TextButton::buttonColourId,Colour(0xff444955));
+        setColour(TextButton::buttonOnColourId,Colour(0xffbd492f));
+        setColour(ComboBox::backgroundColourId,Colour(0xff22252c));
+        setColour(ComboBox::outlineColourId,edge);
+        setColour(Label::textColourId,light);
+        setColour(TextEditor::backgroundColourId,Colour(0xff252933));
+        setColour(TextEditor::outlineColourId,edge);
+        setColour(ScrollBar::thumbColourId,Colour(0xff808592));
+    }
+    Font getTextButtonFont(TextButton&,int h) override {return FontOptions(h>40?16.f:12.5f,Font::bold);}
+    Font getComboBoxFont(ComboBox&) override {return FontOptions(15.f,Font::bold);}
+    void positionComboBoxText(ComboBox& b,Label& l) override
+    {
+        l.setBounds(0,0,b.getWidth()-18,b.getHeight()); l.setFont(getComboBoxFont(b)); l.setJustificationType(Justification::centred);
+    }
+    void drawButtonBackground(Graphics& g,Button& b,const Colour& base,bool hover,bool down) override
+    {
+        auto r=b.getLocalBounds().toFloat().reduced(0.5f);
+        bool fire=b.getButtonText()=="FIRE";
+        if(b.getComponentID()=="tab")
+        {
+            Path tab;
+            tab.startNewSubPath(0,r.getBottom());tab.lineTo(9,1);tab.lineTo(r.getRight()-9,1);
+            tab.lineTo(r.getRight(),r.getBottom());tab.closeSubPath();
+            g.setColour(hover?base.brighter(0.15f):base);g.fillPath(tab);
+            return;
+        }
+        if(!fire && b.getHeight()<=26)
+        {
+            g.setColour(down?base.darker():hover?base.brighter(0.2f):base);
+            g.fillRoundedRectangle(r,2);
+            return;
+        }
+        float radius=fire?14.f:2.f;
+        if(fire)
+        {
+            g.setColour(edge);g.fillRoundedRectangle(r,radius+2);
+            r.reduce(4,4);
+        }
+        auto c=down?base.darker(0.3f):hover?base.brighter(0.18f):base;
+        g.setGradientFill(ColourGradient(c.brighter(fire?0.35f:0.09f),0,r.getY(),c.darker(fire?0.38f:0.13f),0,r.getBottom(),false));
+        g.fillRoundedRectangle(r,radius);
+        g.setColour(edge);g.drawRoundedRectangle(r,radius,1);
+        g.setColour(Colours::white.withAlpha(fire?0.32f:0.09f));g.drawRoundedRectangle(r.reduced(1),radius,1);
+    }
+    void drawRotarySlider(Graphics& g,int x,int y,int w,int h,float v,float,float,Slider& s) override
+    {
+        float cx=x+w*0.5f,cy=y+h*0.5f,r=jmin(w,h)*0.45f;
+        float start=-2.38f,angle=start+4.76f*v;
+        auto colour=s.findColour(Slider::rotarySliderFillColourId);
+        auto arc=[&](float end,Colour c){
+            Path p;p.addCentredArc(cx,cy,r,r,0,start,end,true);
+            g.setColour(c);g.strokePath(p,PathStrokeType(jmax(3.f,r*0.24f)));
+        };
+        arc(2.38f,edge);arc(angle,colour);
+        g.setColour(light);g.fillEllipse(cx+r*std::sin(angle)-2.4f,cy-r*std::cos(angle)-2.4f,4.8f,4.8f);
+        if(r>=21)
+        {
+            g.setFont(FontOptions(r>28?14.f:12.f,Font::bold));
+            g.drawText(s.getTextFromValue(s.getValue()),x,y,w,h,Justification::centred);
+        }
+    }
+    void drawLinearSlider(Graphics& g,int,int,int w,int h,float pos,float,float,Slider::SliderStyle,Slider& s) override
+    {
+        if(s.isHorizontal())
+        {
+            w=s.getWidth();
+            g.setColour(edge);g.fillRoundedRectangle(0,0,float(w),float(h),3);
+            float ratio=float(s.valueToProportionOfLength(s.getValue()));
+            g.setColour(s.findColour(Slider::trackColourId).withAlpha(0.35f));g.fillRect(1,1,int((w-2)*ratio),h-2);
+            g.setColour(light);g.setFont(FontOptions(11.5f,Font::bold));
+            g.drawText(s.getName(),6,0,w/2,h,Justification::centredLeft);
+            g.drawText(s.getTextFromValue(s.getValue()),w/2-6,0,w/2+1,h,Justification::centredRight);
+            return;
+        }
+        int cx=w/2,k=int(pos);
+        g.setColour(edge);g.fillRect(cx-3,5,6,h-10);
+        for(int i=0;i<11;i++)
+        {
+            g.setColour(muted.withAlpha(0.45f));
+            g.fillRect(cx+6,7+(h-14)*i/10,i%5==0?8:4,1);
+        }
+        g.setColour(edge);g.fillRoundedRectangle(float(cx-11),float(k-7),22,15,2);
+        g.setGradientFill(ColourGradient(Colour(0xff8a91a1),0,float(k-6),Colour(0xff424753),0,float(k+6),false));
+        g.fillRect(cx-10,k-6,20,12);
+        g.setColour(light);g.fillRect(cx-9,k-1,18,2);
+    }
+};
+
+struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDropTarget, Timer, ListBoxModel
+{
+    Engine& e;
+    Preview preview;
+    ThreadPool jobs{1};
+    ConsoleSkin skin;
+    TooltipWindow tips{this,500};
+    TextEditor search;
+    ListBox samples{"Samples",this};
+    Array<File> sources,filtered;
+    String tag;
+    File folder{"Z:\\SKII BANKS\\FOLEY-OUT\\PACKS\\KROTOS"};
+    int scale=500;
+    bool edit=false;
+    RangedAudioParameter* gesture=nullptr;
+    int handle=0;
+    OwnedArray<Component> widgets;
+    OwnedArray<State::SliderAttachment> sliders;
+    OwnedArray<State::ButtonAttachment> buttons;
+    std::unique_ptr<FileChooser> chooser;
+    ComboBox presets;
+    Array<File> patches;
+    TextButton fire{"FIRE"};
+    int current=1,selected=0,version=-1,drag=-1;
+    float levels[4]{};
+    String status;
+    const Colour bg{0xff292d36},card{0xff343945},dim{0xffb4bbca},ink{0xfff0f3f8},dark{0xff191c23};
+    Panel(Engine& engine):e(engine),preview(engine)
+    {
+        setSize(1440,768);
+        setLookAndFeel(&skin);
+        addAndMakeVisible(presets); presets.setBounds(437,4,451,28);
+        addAndMakeVisible(search);search.setBounds(9,240,240,29);
+        search.setTextToShowWhenEmpty("Search samples...",dim);
+        search.onTextChange=[this]{filter();};
+        addAndMakeVisible(samples);samples.setBounds(5,276,250,450);
+        samples.setRowHeight(25); samples.setColour(ListBox::backgroundColourId,bg);
+        samples.setMultipleSelectionEnabled(false);
+        scan(folder);
+        presets.onChange=[this]{
+            int n=presets.getSelectedId()-1;
+            if(n>=0 && n<patches.size())
+                if(auto xml=parseXML(patches[n])) e.restore(ValueTree::fromXml(*xml));
+        };
+        addAndMakeVisible(fire); fire.setBounds(1338,47,70,62);
+        fire.setColour(TextButton::buttonColourId,Colour(0xffd53121));
+        fire.onStateChange=[this]{
+            if(fire.isDown()){e.pressed=true; e.manual=1;}
+            else if(e.pressed.exchange(false)) e.manual.fetch_or(2);
+        };
+        rebuild(); startTimerHz(24);
+    }
+    ~Panel() override {if(gesture) gesture->endChangeGesture();samples.setModel(nullptr); if(e.pressed.exchange(false)) e.manual.fetch_or(2); e.audition({}); setLookAndFeel(nullptr);}
+    void scan(File dir)
+    {
+        folder=dir;
+        tag.clear(); search.clear();version=-1;
+        jobs.addJob([safe=SafePointer<Panel>(this),dir]{
+            auto files=dir.findChildFiles(File::findFiles,true,"*.wav;*.aif;*.aiff;*.flac",File::FollowSymlinks::no);
+            if(dir==File("Z:\\SKII BANKS\\FOLEY-OUT\\PACKS\\KROTOS"))
+            {
+                files.addArray(File("Z:\\SKII BANKS\\FOLEY-OUT\\PACKS\\SOUNDLY").findChildFiles(File::findFiles,false,"*.wav"));
+                files.addArray(File("Z:\\SKII BANKS\\FOLEY_SKII").findChildFiles(File::findFiles,false,"*.wav"));
+            }
+            files.sort();
+            MessageManager::callAsync([safe,dir,files=std::move(files)]{
+                if(safe && safe->folder==dir){safe->sources=files;safe->filter();}
+            });
+        });
+    }
+    void filter()
+    {
+        samples.deselectAllRows();
+        filtered.clearQuick();
+        auto query=search.getText().trim();
+        for(auto& f:sources)
+        {
+            auto name=f.getFileName();
+            if(name.startsWith("._") || (query.isNotEmpty() && !name.containsIgnoreCase(query))) continue;
+            if(tag.isNotEmpty() && !f.getFullPathName().containsIgnoreCase(tag)) continue;
+            filtered.add(f);
+        }
+        samples.updateContent();samples.repaint();
+    }
+    int getNumRows() override {return filtered.size();}
+    void paintListBoxItem(int row,Graphics& g,int w,int h,bool active) override
+    {
+        if(row>=filtered.size()) return;
+        g.fillAll(active?Colour(0xff565e70):row%2?card:bg);
+        g.setColour(active?ink:Colour(0xffd2d7e1));g.setFont(FontOptions(13));
+        g.drawText(filtered[row].getFileName(),8,0,w-14,h,Justification::centredLeft);
+    }
+    String getTooltipForRow(int row) override {return filtered[row].getFullPathName();}
+    var getDragSourceDescription(const SparseSet<int>& rows) override
+    {
+        return rows.size()?var(filtered[rows[0]].getFullPathName()):var();
+    }
+    bool isInterestedInDragSource(const SourceDetails& d) override {return d.sourceComponent==&samples;}
+    void itemDropped(const SourceDetails& d) override
+    {
+        e.audition({});
+        auto p=d.localPosition;
+        if(p.x>=260 && p.x<876) filesDropped({d.description.toString()},p.x,p.y);
+    }
+    void listBoxItemClicked(int row,const MouseEvent&) override
+    {
+        if(row>=0 && row<filtered.size()) e.audition(e.decode(filtered[row]));
+    }
+    void listBoxItemDoubleClicked(int row,const MouseEvent&) override { insertRow(row); }
+    void insertRow(int row)
+    {
+        e.audition({});
+        if(row>=0 && row<filtered.size()) add(current*4+selected,{filtered[row]});
+    }
+    void refresh()
+    {
+        patches=library().findChildFiles(File::findFiles,true,"*.krz");
+        patches.sort();
+        presets.clear(dontSendNotification);
+        for(int i=0;i<patches.size();i++) presets.addItem(patches[i].getFileNameWithoutExtension(),i+1);
+        presets.setText(e.title,dontSendNotification);
+    }
+    TextButton* button(String text,int x,int y,int w,int h,std::function<void()> fn,String id={})
+    {
+        auto b=new TextButton(text);
+        widgets.add(b); addAndMakeVisible(b); b->setBounds(x,y,w,h);
+        b->onClick=std::move(fn);
+        if(id.isNotEmpty())
+        {
+            b->setClickingTogglesState(true);
+            buttons.add(new State::ButtonAttachment(e.state,id,*b));
+        }
+        return b;
+    }
+    void dial(String id,String text,int x,int y,int w,Colour colour,int size=48)
+    {
+        auto label=new Label({},text);
+        widgets.add(label); addAndMakeVisible(label); label->setBounds(x,y,w,19);
+        label->setFont(FontOptions(12)); label->setJustificationType(Justification::centred);
+        label->setColour(Label::textColourId,dim);
+        auto s=new Slider(Slider::RotaryHorizontalVerticalDrag,Slider::NoTextBox);
+        widgets.add(s); addAndMakeVisible(s); s->setBounds(x,y+17,w,size);
+        s->setPopupDisplayEnabled(true,true,this);
+        s->setTooltip(e.state.getParameter(id)->getName(80));
+        s->setColour(Slider::rotarySliderFillColourId,colour);
+        s->setColour(Slider::thumbColourId,ink);
+        sliders.add(new State::SliderAttachment(e.state,id,*s));
+    }
+    void choose(int index,int slot=-1)
+    {
+        bool save=index==-1;
+        auto dir=library();
+        if(save) dir.createDirectory();
+        chooser=std::make_unique<FileChooser>(save?"Save preset":index==-2?"Load impulse response":"Add samples",
+            save?dir:File("Z:\\SKII BANKS\\FOLEY-OUT"),save?"*.krz":"*.wav;*.aif;*.aiff;*.flac",save);
+        chooser->launchAsync(FileBrowserComponent::canSelectFiles | (save?
+            FileBrowserComponent::saveMode|FileBrowserComponent::warnAboutOverwriting:
+            FileBrowserComponent::openMode|(index>=0?FileBrowserComponent::canSelectMultipleItems:0)),
+            [this,index,slot](const FileChooser& fc)
+            {
+                e.audition({});
+                auto result=fc.getResults();
+                if(result.isEmpty()) return;
+                if(index==-1)
+                {
+                    auto file=result[0].withFileExtension("krz");
+                    auto t=e.snapshot();
+                    t.setProperty("title",file.getFileNameWithoutExtension(),nullptr);
+                    if(t.createXml()->writeTo(file))
+                    {
+                        const ScopedLock l(e.filesLock);
+                        e.title=file.getFileNameWithoutExtension(); refresh(); status="Saved";
+                    }
+                    else status="Save failed";
+                }
+                else if(index==-2) e.setIR(result[0].getFullPathName());
+                else if(slot>=0)
+                {
+                    Bank b;
+                    { const ScopedLock l(e.filesLock); b.clips=e.banks[index].clips; }
+                    auto clip=e.decode(result[0]);
+                    if(slot<(int)b.clips.size() && clip->data.getNumSamples())
+                    {
+                        b.clips[slot]=std::move(clip);
+                        e.replace(index,std::move(b));
+                    }
+                    else status="Cannot relink sample";
+                }
+                else add(index,result);
+            },save?nullptr:&preview);
+    }
+    void exportMenu()
+    {
+        if(jobs.getNumJobs()){status="Busy, try export again shortly";return;}
+        PopupMenu m;
+        m.addItem(1,"WAV    /    Mix");
+        m.addItem(2,"WAV    /    Mix + four stereo layers");
+        m.addItem(3,"Five variations    /    Mix");
+        m.addItem(4,"Five variations    /    Mix + layers");
+        m.showMenuAsync({},[safe=SafePointer<Panel>(this)](int id){
+            if(!safe || !id) return;
+            safe->chooser=std::make_unique<FileChooser>("Export WAVs to folder");
+            safe->chooser->launchAsync(FileBrowserComponent::openMode|FileBrowserComponent::canSelectDirectories,
+                [safe,id](const FileChooser& fc){
+                    auto dir=fc.getResult();
+                    if(!safe || !dir.isDirectory()) return;
+                    safe->status="Rendering...";
+                    auto rate=safe->e.getSampleRate();
+                    safe->jobs.addJob([safe,id,dir,rate,t=safe->e.snapshot()]{
+                        auto result=renderPatch(t,dir,id%2==0,id>2?5:1,rate>0?rate:48000);
+                        MessageManager::callAsync([safe,result]{if(safe) safe->status=result;});
+                    });
+                });
+        });
+    }
+    void add(int i,const Array<File>& files)
+    {
+        Bank b;
+        {const ScopedLock l(e.filesLock); b.clips=e.banks[i].clips;}
+        for(auto f:files)
+        {
+            if(b.clips.size()>=5) break;
+            auto c=e.decode(f);
+            if(c->data.getNumSamples()) b.clips.push_back(c);
+            else status="Cannot read "+f.getFileName();
+        }
+        e.replace(i,std::move(b));
+    }
+    void menu(int i)
+    {
+        PopupMenu m;
+        const ScopedLock l(e.filesLock);
+        int n=0;
+        for(auto& c:e.banks[i].clips)
+        {
+            ++n;
+            auto name=c->file.getFileName();
+            m.addItem(20+n,(c->data.getNumSamples()?"Replace   ":"Relink missing   ")+name);
+            m.addItem(n,"Remove   "+name);
+        }
+        m.addItem(10,"Clear bank");
+        m.showMenuAsync({},[safe=SafePointer<Panel>(this),i](int id){
+            if(!safe || !id) return;
+            if(id>20){safe->choose(i,id-21);return;}
+            auto& engine=safe->e;
+            const ScopedLock lock(engine.filesLock);
+            Bank b; b.clips=engine.banks[i].clips;
+            if(id==10) b.clips.clear();
+            else if(id<=(int)b.clips.size()) b.clips.erase(b.clips.begin()+id-1);
+            engine.replace(i,std::move(b));
+        });
+    }
+    void rebuild()
+    {
+        sliders.clear(); buttons.clear(); widgets.clear();
+        button("SAVE",1133,5,57,26,[this]{choose(-1);});
+        button("INIT",1074,5,54,26,[this]{e.restore(e.defaults);});
+        button("REFRESH",1195,5,73,26,[this]{refresh();});
+        button("EXPORT",1273,5,73,26,[this]{exportMenu();});
+        for(int n:{-1,1}) button(n<0?"<":">",n<0?403:893,5,29,26,[this,n]{
+            int count=patches.size();
+            if(count) presets.setSelectedItemIndex((presets.getSelectedItemIndex()+n+count)%count);
+        });
+        button("LIBRARY",9,47,117,27,[this]{scan(File("Z:\\SKII BANKS\\FOLEY-OUT\\PACKS\\KROTOS"));});
+        button("FOLDER...",132,47,117,27,[this]{
+            chooser=std::make_unique<FileChooser>("Browse sample folder",folder);
+            chooser->launchAsync(FileBrowserComponent::openMode|FileBrowserComponent::canSelectDirectories,
+                [this](const FileChooser& fc){if(fc.getResult().isDirectory()) scan(fc.getResult());});
+        });
+        StringArray tags{"Weapons","Sci-Fi","Foley","Burst","Single","Shotgun","Auto","Pistol","Rifle","Near","Mid","Far","Mech","Impact","EMF"};
+        for(int i=0;i<tags.size();i++)
+        {
+            auto key=tags[i];
+            auto b=button(key.toUpperCase(),9+i%3*81,84+i/3*30,78,25,[this,key]{
+                tag=tag==key?String():key;filter();version=-1;
+            });
+            if(tag==key) b->setColour(TextButton::buttonColourId,Colour(0xff717b92));
+        }
+        button("STOP",9,733,66,26,[this]{e.audition({});});
+        button("ADD TO BANK "+String(selected+1),82,733,167,26,[this]{insertRow(samples.getSelectedRow());});
+        button("BURST",1326,115,93,26,{},"Burst");
+        dial("RPM","FIRE RATE",1329,147,86,dim,63);
+        dial("Jitter","JITTER",1241,168,67,dim,42);
+        dial("Charge","CHARGE",1169,168,67,dim,42);
+        for(int n:{-1,1}) button(n<0?"-":"+",n<0?899:1008,192,28,24,[this,n]{scale=jlimit(125,4000,n<0?scale*2:scale/2);});
+        auto colour=accents[current];
+        auto tab=[&](int i,int x,int y,int w,int h){
+            auto b=button(names[i].toUpperCase(),x,y,w,h,[this,i]{current=i;selected=0;edit=false;version=-1;});
+            if(y==48) b->setComponentID("tab");
+            b->setColour(TextButton::buttonColourId,i==current?accents[i]:accents[i].darker(0.23f));
+            b->setColour(TextButton::textColourOffId,i==current && i!=1?dark:ink);
+        };
+        for(int i=0;i<=4;i++)
+        {
+            int x=888+i*109;
+            auto s=new Slider(Slider::LinearVertical,Slider::NoTextBox);
+            widgets.add(s);addAndMakeVisible(s);s->setBounds(x+42,295,36,117);
+            sliders.add(new State::SliderAttachment(e.state,i==4?String("Master"):layer(i)+"Gain",*s));
+            if(i==4) continue;
+            tab(i,x,245,102,23);
+            auto l=layer(i);
+            button("M",x+23,414,26,22,{},l+"Mute");
+            button("S",x+53,414,26,22,{},l+"Solo");
+            dial(l+"Send","REVERB",x,444,51,dim,40);
+            dial(l+"Pan","PAN",x+52,444,50,dim,40);
+            for(int j=0;j<2;j++)
+            {
+                auto fx=new Slider(Slider::LinearHorizontal,Slider::NoTextBox);
+                widgets.add(fx);addAndMakeVisible(fx);fx->setBounds(x+2,511+27*j,98,22);
+                fx->setName(j?"LPF":"DRIVE");
+                fx->setColour(Slider::trackColourId,accents[i]);
+                fx->setPopupDisplayEnabled(true,false,this);
+                sliders.add(new State::SliderAttachment(e.state,l+(j?"Filter":"Drive"),*fx));
+            }
+        }
+        for(int i=0;i<4;i++)
+        {
+            tab(i,265+122*i,48,129,30);
+            int y=80+i*124,j=current*4+i;
+            auto k=bank(j);
+            button("+",523,y+4,25,22,[this,j]{choose(j);});
+            button("...",551,y+4,27,22,[this,j]{menu(j);});
+            button("TRIM",592,y+93,63,22,{},k+"Trim");
+            button("RND",714,y+93,63,22,{},k+"Random");
+            button("M",831,y+28,25,23,{},k+"Mute");
+            button("S",831,y+56,25,23,{},k+"Solo");
+            dial(k+"Speed","SPEED",582,y+3,84,colour,72);
+            dial(k+"Level","LEVEL",704,y+3,84,colour,72);
+        }
+        button(edit?(current==3?"REVERB":"SYNTH"):"CHANNEL",766,48,96,26,[this]{edit=!edit;version=-1;});
+        StringArray keys{"PitchVar","GainVar","Start","End","Attack","Release","Bend","BendMs"};
+        StringArray labels{"VAR st","VAR dB","IN %","OUT %","ATT ms","FADE ms","BEND st","TIME ms"};
+        for(int n=0;n<8;n++) dial(bank(current*4+selected)+keys[n],labels[n],885+68*n,617,68,colour,60);
+        auto l=layer(current);
+        if(edit)
+        {
+            dial(l+"Delay","OFFSET ms",285,628,110,colour,78);
+            dial(l+"Filter","LOW PASS",413,628,110,colour,78);
+            dial(l+"Drive","DRIVE",541,628,110,colour,78);
+            dial(l+"Send","REVERB",669,628,110,colour,78);
+        }
+        else if(current<3)
+        {
+            StringArray synth{"Synth","Hz","Sweep","Length","FM","Ratio"};
+            StringArray titles{"GAIN","BASE Hz","SWEEP","DECAY ms","FM","RATIO"};
+            int xs[]{777,266,342,777,266,342},ys[]{676,598,598,598,676,676};
+            for(int n=0;n<6;n++) dial(l+synth[n],titles[n],xs[n],ys[n],77,colour,55);
+        }
+        else
+        {
+            button("LOAD IR",452,690,105,30,[this]{choose(-2);});
+            button("CLEAR",566,690,94,30,[this]{e.setIR({});});
+        }
+        repaint();
+    }
+    void timerCallback() override
+    {
+        if(version!=e.revision.load())
+        {
+            const ScopedLock l(e.filesLock);
+            version=e.revision; refresh(); rebuild();
+        }
+        for(int i=0;i<4;i++) levels[i]=jmax(levels[i]*0.89f,e.meter[i].exchange(0));
+        repaint();
+    }
+    void paint(Graphics& g) override
+    {
+        const ScopedLock lock(e.filesLock);
+        g.fillAll(bg);
+        auto text=[&](String s,int x,int y,int w,int h,Colour c,float size){
+            g.setColour(c); g.setFont(FontOptions(size,Font::bold)); g.drawText(s,x,y,w,h,Justification::centredLeft);
+        };
+        auto centre=[&](String s,int x,int y,int w,int h,Colour c,float size){
+            g.setColour(c);g.setFont(FontOptions(size,Font::bold));g.drawText(s,x,y,w,h,Justification::centred);
+        };
+        auto panel=[&](int x,int y,int w,int h,Colour c){
+            g.setGradientFill(ColourGradient(c.brighter(0.06f),0,float(y),c,0,float(y+h),false));
+            g.fillRect(x,y,w,h);g.setColour(dark);g.drawRect(x,y,w,h);
+        };
+        panel(0,0,1440,37,dark);
+        panel(0,37,260,731,card);
+        panel(260,37,616,542,card);
+        panel(260,579,616,189,bg);
+        panel(876,37,564,199,bg);
+        panel(876,236,564,343,card);
+        panel(876,579,564,189,bg);
+        text("KROTOZ",14,0,180,37,ink,21);
+        centre("S K I I",1352,0,83,37,ink,18);
+        int missing=0;
+        for(auto& b:e.banks) for(auto& c:b.clips) if(!c->data.getNumSamples()) ++missing;
+        text(missing?String(missing)+" missing samples":status.isEmpty()?String(filtered.size())+" SAMPLES":status,
+            129,0,264,37,missing?accents[2]:dim,13);
+        panel(891,48,417,123,dark);
+        for(int n=0;n<10;n++)
+        {
+            int x=899+n*40;
+            text(String(scale*n/10),x,49,39,19,dim,11);
+            g.setColour(card);g.drawVerticalLine(x,69,166);
+        }
+        text("ms",1284,49,22,19,dim,11);
+        centre(String(scale)+" ms",928,192,79,24,ink,13);
+        centre("MASTER",1324,245,102,23,ink,13);
+        centre(String(float(e.master),1)+" dB",1324,270,102,24,dim,14);
+        centre("MIDI",1324,444,102,23,dim,12);
+        centre("60   ALL",1324,471,102,21,ink,13);
+        centre("61 - 64",1324,497,102,21,ink,13);
+        centre("LAYERS",1324,518,102,21,dim,12);
+        auto wave=[&](Clip& c,int x,int y,int w,int h,Colour colour,float start=0,float stop=1){
+            g.setColour(colour);
+            for(int a=0;a<w;a++)
+            {
+                int lo=jlimit(0,4095,int(4096*(start+(stop-start)*a/w)));
+                int hi=jlimit(lo+1,4096,int(4096*(start+(stop-start)*(a+1)/w)));
+                float height=jmin(1.f,*std::max_element(c.peaks.begin()+lo,c.peaks.begin()+hi))*h;
+                g.drawVerticalLine(x+a,y-height,y+height+0.5f);
+            }
+        };
+        float maxLevel=0;
+        for(int i=0;i<4;i++)
+        {
+            auto c=accents[i];
+            int y=98,x=899+jmin(398,int(e.strips[i].delay*400/scale));
+            for(int j=4*i;j<4*i+4;j++)
+                if(!e.banks[j].clips.empty())
+                {
+                    auto& sample=*e.banks[j].clips.front();
+                    auto& p=e.players[j];
+                    if(sample.rate>0 && sample.data.getNumSamples() && !p.mute)
+                    {
+                        float from=p.start*0.01f+(p.trim?float(sample.onset)/sample.data.getNumSamples():0.f);
+                        float length=p.end*0.01f-from;
+                        if(length<=0) continue;
+                        double width=400000.0*sample.data.getNumSamples()*length/sample.rate/p.speed/scale;
+                        int w=jmin(1299-x,jmax(1,int(width)));
+                        wave(sample,x,y,w,28,c.withAlpha(0.78f),from,from+length*float(jmin(1.0,w/width)));
+                    }
+                }
+            int marker=125+i*11;
+            g.setColour(c); g.fillRect(x,marker,2,10);g.fillRect(jmin(1221,x),marker,78,10);
+            centre(names[i].toUpperCase()+" "+String(float(e.strips[i].delay),0),jmin(1221,x),marker,78,10,dark,10);
+            int mx=888+i*109;
+            centre(String(float(e.strips[i].gain),1)+" dB",mx,270,102,24,dim,14);
+            maxLevel=jmax(maxLevel,levels[i]);
+            g.setColour(dark);g.fillRect(mx+25,302,12,103);
+            int h=jlimit(0,103,int(103+Decibels::gainToDecibels(levels[i])*1.9f));
+            g.setColour(levels[i]>1?Colours::red:c);g.fillRect(mx+26,405-h,10,h);
+            g.setColour(dark);g.drawVerticalLine(mx+105,244,568);
+            auto& b=e.banks[current*4+i];
+            y=80+i*124;
+            auto accent=accents[current];
+            g.setColour(bg);g.fillRect(262,y,612,122);
+            if(selected==i){g.setColour(accent);g.fillRect(262,y,3,122);}
+            text("BANK "+String(i+1)+"  ("+String((int)b.clips.size())+")",277,y+3,84,23,selected==i?accent:dim,12);
+            panel(277,y+30,300,83,Colour(0xff20242c));
+            if(b.clips.empty()) centre("DRAG AND DROP SAMPLES HERE",277,y+30,300,83,dim,12);
+            else
+            {
+                auto& sample=*b.clips.front();
+                text(sample.file.getFileName(),359,y+3,160,23,sample.rate?ink:accents[2],12);
+                wave(sample,278,y+71,298,38,accent);
+                auto& p=e.players[current*4+i];
+                g.setColour(bg.withAlpha(0.82f));
+                int left=int(p.start*2.98f),right=int(p.end*2.98f);
+                g.fillRect(278,y+31,left,81);
+                g.fillRect(278+right,y+31,298-right,81);
+                g.setColour(ink);g.fillRect(278+left,y+31,2,81);g.fillRect(276+right,y+31,2,81);
+            }
+        }
+        g.setColour(dark);g.fillRect(1349,302,12,103);
+        int h=jlimit(0,103,int(103+(Decibels::gainToDecibels(maxLevel)+float(e.master))*1.9f));
+        g.setColour(dim);g.fillRect(1350,405-h,10,h);
+        centre(names[current].toUpperCase()+"    /    BANK "+String(selected+1)+"    /    ENVELOPE & VARIATION",878,587,559,26,ink,13);
+        int slot=current*4+selected;
+        auto& b=e.banks[slot];
+        auto& player=e.players[slot];
+        panel(900,703,516,48,dark);
+        if(b.clips.empty()) centre("Select a waveform to edit its bank",900,703,516,48,dim,13);
+        else
+        {
+            auto& clip=*b.clips.front();
+            float start=player.start/100.f;
+            if(player.trim && clip.data.getNumSamples()) start+=float(clip.onset)/clip.data.getNumSamples();
+            float end=player.end/100.f;
+            if(end>start && clip.rate>0)
+            {
+                wave(clip,904,727,508,21,accents[current].withAlpha(0.65f),start,end);
+                double ms=(end-start)*clip.data.getNumSamples()*1000/clip.rate/player.speed;
+                float a=float(player.attack/ms),r=float(player.release/ms);
+                Path env;
+                for(int k=0;k<=508;k++)
+                {
+                    float t=k/508.f;
+                    float gain=jmin(1.f,a>0?t/a:1.f,(1.f-t)/r);
+                    if(!k) env.startNewSubPath(904,746-38*gain);
+                    else env.lineTo(904.f+k,746-38*gain);
+                }
+                g.setColour(ink);g.strokePath(env,PathStrokeType(1.3f));
+            }
+            else centre("IN must precede OUT",900,703,516,48,accents[2],13);
+        }
+        centre(edit?"CHANNEL":current==3?"CONVOLUTION":current==2?"SUB SYNTH":"FM SYNTH",264,582,610,23,ink,13);
+        if(edit) return;
+        if(current==3) centre(e.irPath.isEmpty()?"Drop an impulse response here":File(e.irPath).getFileName(),275,628,590,40,dim,15);
+        else for(int i=0;i<2;i++)
+        {
+            int x=424+175*i;
+            text(i?"AMP ENV":"PITCH ENV",x,608,166,19,dim,12);
+            panel(x,629,166,111,dark);
+            auto& s=e.strips[current];
+            g.setColour(card);
+            for(int j=1;j<4;j++){g.drawVerticalLine(x+j*41,630,739);g.drawHorizontalLine(630+j*27,float(x+1),float(x+165));}
+            Path curve;
+            for(int k=0;k<=160;k++)
+            {
+                float t=k/160.f;
+                float value=i?std::exp(-7.f*t*1000.f/s.length):0.5f+s.sweep/96.f*jmax(0.f,1.f-t/0.55f);
+                float yy=734-99*value;
+                if(k==0) curve.startNewSubPath(float(x+3),yy);
+                else curve.lineTo(float(x+3+k),yy);
+            }
+            g.setColour(Colour(0xffb0d7ec));g.strokePath(curve,PathStrokeType(1.6f));
+            if(i) g.fillEllipse(x+160.f*s.length/7000,695,6,6);
+            else g.fillEllipse(float(x),731-99*(0.5f+s.sweep/96.f),6,6);
+        }
+    }
+    void mouseDown(const MouseEvent& m) override
+    {
+        if(m.x>=891 && m.x<1308 && m.y>=125 && m.y<169)
+        {
+            drag=(m.y-125)/11; e.state.getParameter(layer(drag)+"Delay")->beginChangeGesture();mouseDrag(m);
+        }
+        else if(m.x>=260 && m.x<876 && m.y>=80 && m.y<576)
+        {
+            selected=(m.y-80)/124;version=-1;
+            int j=current*4+selected;
+            if(m.x>=274 && m.x<=581 && (m.y-80)%124>=30)
+            {
+                float x=(m.x-278)/2.98f;
+                auto& p=e.players[j];
+                if(jmin(std::abs(x-p.start),std::abs(x-p.end))<=4)
+                {
+                    handle=std::abs(x-p.start)<std::abs(x-p.end)?1:2;
+                    gesture=e.state.getParameter(bank(j)+(handle==1?"Start":"End"));
+                    gesture->beginChangeGesture();
+                }
+            }
+        }
+        else if(!edit && current<3 && m.y>=629 && m.y<=740 && m.x>=424 && m.x<=765)
+        {
+            handle=m.x<595?3:4;
+            gesture=e.state.getParameter(layer(current)+(handle==3?"Sweep":"Length"));
+            gesture->beginChangeGesture();mouseDrag(m);
+        }
+    }
+    void mouseDrag(const MouseEvent& m) override
+    {
+        if(drag>=0) e.state.getParameter(layer(drag)+"Delay")->setValueNotifyingHost(jlimit(0.f,1.f,(m.x-899)*scale/800000.f));
+        if(gesture)
+        {
+            auto& p=e.players[current*4+selected];
+            float x=(m.x-278)/298.f;
+            if(handle==1) x=jmin(x,p.end*0.01f-0.0001f);
+            if(handle==2) x=jmax(x,p.start*0.01f+0.0001f);
+            if(handle==3) x=(734-m.y)/99.f;
+            if(handle==4) x=((m.x-602)*7000.f/160.f-10.f)/2990.f;
+            gesture->setValueNotifyingHost(jlimit(0.f,1.f,x));
+        }
+    }
+    void mouseUp(const MouseEvent&) override
+    {
+        if(drag>=0) e.state.getParameter(layer(drag)+"Delay")->endChangeGesture();
+        if(gesture){gesture->endChangeGesture();gesture=nullptr;}
+        drag=-1;
+    }
+    bool isInterestedInFileDrag(const StringArray&) override {return true;}
+    void filesDropped(const StringArray& files,int,int y) override
+    {
+        Array<File> list;
+        for(auto& path:files)
+        {
+            File f(path);
+            if(f.isDirectory()) list.addArray(f.findChildFiles(File::findFiles,false,"*.wav;*.aif;*.flac"));
+            else list.add(f);
+        }
+        if(current==3 && y>=579 && !list.isEmpty()) e.setIR(list[0].getFullPathName());
+        else add(current*4+(y>=80 && y<576?(y-80)/124:selected),list);
+    }
+};
+
+struct Editor : AudioProcessorEditor
+{
+    Panel panel;
+    Editor(Engine& e):AudioProcessorEditor(e),panel(e)
+    {
+        addAndMakeVisible(panel);
+        setResizable(true,true); setResizeLimits(990,528,2880,1536);
+        getConstrainer()->setFixedAspectRatio(1440.0/768);
+        setSize(1350,720);
+    }
+    void resized() override {panel.setTransform(AffineTransform::scale(getWidth()/1440.f));}
+};
+AudioProcessorEditor* Engine::createEditor(){return new Editor(*this);}

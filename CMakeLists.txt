@@ -1,0 +1,11 @@
+cmake_minimum_required(VERSION 3.22)
+project(Krotoz VERSION 0.1.0 LANGUAGES C CXX)
+include(FetchContent)
+FetchContent_Declare(JUCE GIT_REPOSITORY https://github.com/juce-framework/JUCE.git GIT_TAG 8.0.10 GIT_SHALLOW TRUE)
+FetchContent_MakeAvailable(JUCE)
+juce_add_plugin(Krotoz COMPANY_NAME SKII PLUGIN_MANUFACTURER_CODE Skii PLUGIN_CODE Krz1
+    IS_SYNTH TRUE NEEDS_MIDI_INPUT TRUE FORMATS VST3 Standalone)
+target_compile_features(Krotoz PRIVATE cxx_std_20)
+target_compile_definitions(Krotoz PUBLIC JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0)
+target_link_libraries(Krotoz PRIVATE juce::juce_audio_utils juce::juce_dsp PUBLIC juce::juce_recommended_config_flags)
+target_sources(Krotoz PRIVATE Plugin.cpp)
