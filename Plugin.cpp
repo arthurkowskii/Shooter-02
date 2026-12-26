@@ -671,7 +671,8 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
     TextEditor search;
     ListBox samples{"Samples",this};
     Array<File> sources,filtered;
-    String tag;
+    StringArray activeTags;
+    bool matchAll=true;
     File folder=samplesDir();
     int scale=500;
     bool edit=false;
@@ -694,9 +695,16 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
         setLookAndFeel(&skin);
         addAndMakeVisible(presets); presets.setBounds(437,4,451,28);
         addAndMakeVisible(search);search.setBounds(9,240,240,29);
-        search.setTextToShowWhenEmpty("Search samples...",dim);
-        search.onTextChange=[this]{filter();};
-        addAndMakeVisible(samples);samples.setBounds(5,276,250,450);
+        search.setTextToShowWhenEmpty("Search: retro rifle, 8bit...",dim);
+        search.onTextChange=[this]{
+            auto first=search.getText().trim().upToFirstOccurrenceOf(" ",false,false);
+            if(!activeTags.isEmpty() && first.equalsIgnoreCase("retro"))
+            {
+                activeTags.clear();version=-1;
+            }
+            filter();
+        };
+        addAndMakeVisible(samples);samples.setBounds(5,303,250,423);
         samples.setRowHeight(25); samples.setColour(ListBox::backgroundColourId,bg);
         samples.setMultipleSelectionEnabled(false);
         scan(folder);
@@ -717,7 +725,7 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
     void scan(File dir)
     {
         folder=dir;
-        tag.clear(); search.clear();version=-1;
+        activeTags.clear(); search.clear();version=-1;
         jobs.addJob([safe=SafePointer<Panel>(this),dir]{
             auto files=dir.findChildFiles(File::findFiles,true,"*.wav;*.aif;*.aiff;*.flac",File::FollowSymlinks::no);
             files.sort();
@@ -726,22 +734,37 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
             });
         });
     }
+    static bool matches(const String& key,const String& path,const String& name)
+    {
+        if(key.equalsIgnoreCase("bullets")) return path.containsIgnoreCase("Bullet Passbys");
+        if(key.equalsIgnoreCase("retro")) return path.containsIgnoreCase("Retro Hollywood");
+        if(key.equalsIgnoreCase("8-bit") || key.equalsIgnoreCase("8bit"))
+            return name.removeCharacters(" _-").containsIgnoreCase("8bit");
+        if(key.equalsIgnoreCase("firearms") && path.containsIgnoreCase("Retro Hollywood")) return true;
+        if(key.equalsIgnoreCase("mech") && (name.containsIgnoreCase("cocking") || name.containsIgnoreCase("reload"))) return true;
+        return path.containsIgnoreCase(key);
+    }
     void filter()
     {
         samples.deselectAllRows();
         filtered.clearQuick();
-        auto words=StringArray::fromTokens(search.getText()," _-","");
+        auto words=StringArray::fromTokens(search.getText().replace("8-bit","8bit",true)," _-","");
         words.removeEmptyStrings();
+        if(!status.startsWith("Rendering")) status.clear();
+        auto root=samplesDir();
+        auto clean=root.getChildFile("14_RETRO/Retro Hollywood/Edited");
+        bool hasEdits=clean.isDirectory();
         for(auto& f:sources)
         {
             auto name=f.getFileName();
             if(name.startsWith("._")) continue;
-            auto path=f.getRelativePathFrom(folder);
-            if(std::any_of(words.begin(),words.end(),[&](const String& word){return !path.containsIgnoreCase(word);})) continue;
-            if(tag=="Bullets" && f.getParentDirectory().getFileName()!="Bullet Passbys") continue;
-            if(tag=="Retro" && !path.containsIgnoreCase("Retro Hollywood")) continue;
-            if(tag=="8-bit" && !name.removeCharacters(" _-").containsIgnoreCase("8bit")) continue;
-            if(tag!="Bullets" && tag!="Retro" && tag!="8-bit" && tag.isNotEmpty() && !path.containsIgnoreCase(tag)) continue;
+            if(hasEdits && f.getParentDirectory()==clean.getParentDirectory() && (name.startsWithChar('R') || name.startsWithChar('G'))
+               && name.substring(1,3).containsOnly("0123456789") && name.substring(3,4)=="-") continue;
+            auto path=f.getRelativePathFrom(f.isAChildOf(root)?root:folder);
+            auto test=[&](const String& key){return matches(key,path,name);};
+            if(!std::all_of(words.begin(),words.end(),test)) continue;
+            if(!activeTags.isEmpty() && !(matchAll?std::all_of(activeTags.begin(),activeTags.end(),test)
+                                                  :std::any_of(activeTags.begin(),activeTags.end(),test))) continue;
             filtered.add(f);
         }
         samples.updateContent();samples.repaint();
@@ -960,12 +983,16 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
         {
             auto key=tags[i];
             auto b=button(key.toUpperCase(),9+i%3*81,84+i/3*30,78,25,[this,key]{
-                tag=tag==key?String():key;filter();version=-1;
+                if(activeTags.contains(key)) activeTags.removeString(key);
+                else activeTags.add(key);
+                filter();version=-1;
             });
             if(key=="Bullets") b->setTooltip("Bullet pass-bys only");
             if(key=="Retro") b->setTooltip("Hollywood gunshots and ricochets / 1930s and 1940s");
-            if(tag==key) b->setColour(TextButton::buttonColourId,Colour(0xff717b92));
+            if(activeTags.contains(key)) b->setColour(TextButton::buttonColourId,Colour(0xff717b92));
         }
+        button(matchAll?"MATCH ALL":"MATCH ANY",9,274,116,24,[this]{matchAll=!matchAll;filter();version=-1;});
+        button("CLEAR FILTERS",131,274,118,24,[this]{activeTags.clear();search.clear();matchAll=true;filter();version=-1;});
         button("STOP",9,733,66,26,[this]{e.audition({});});
         button("ADD TO BANK "+String(selected+1),82,733,167,26,[this]{insertRow(samples.getSelectedRow());});
         button("BURST",1326,115,93,26,{},"Burst");
