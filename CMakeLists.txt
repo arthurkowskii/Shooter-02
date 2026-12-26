@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(Shooter02 VERSION 0.1.2 LANGUAGES C CXX)
+project(Shooter02 VERSION 0.1.3 LANGUAGES C CXX)
 include(FetchContent)
 FetchContent_Declare(JUCE GIT_REPOSITORY https://github.com/juce-framework/JUCE.git GIT_TAG 8.0.10 GIT_SHALLOW TRUE)
 FetchContent_MakeAvailable(JUCE)

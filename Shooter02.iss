@@ -1,5 +1,5 @@
 #define MyAppName "Shooter 02"
-#define MyAppVersion "0.1.2"
+#define MyAppVersion "0.1.3"
 #define MyAppPublisher "SKII"
 
 [Setup]
@@ -8,7 +8,7 @@ AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher={#MyAppPublisher}
-VersionInfoVersion=0.1.2.0
+VersionInfoVersion=0.1.3.0
 VersionInfoProductName={#MyAppName}
 VersionInfoCompany={#MyAppPublisher}
 VersionInfoDescription=Shooter 02 installer
@@ -33,6 +33,9 @@ RestartApplications=no
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
+#if DirExists(SourcePath + "\build\USC")
+Source: "build\USC\*.wav"; DestDir: "{userappdata}\SKII\Shooter 02\Samples"; Flags: onlyifdoesntexist recursesubdirs uninsneveruninstall
+#endif
 Source: "build\Shooter02_artefacts\Release\Standalone\Shooter 02.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "build\Shooter02_artefacts\Release\VST3\Shooter 02.vst3\*"; DestDir: "{localappdata}\Programs\Common\VST3\Shooter 02.vst3"; Flags: ignoreversion recursesubdirs createallsubdirs
 

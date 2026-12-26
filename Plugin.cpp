@@ -74,6 +74,12 @@ State::ParameterLayout layout()
             add(b+"End",t+"End %",0,100,100,0.001f);
         }
     }
+    for(int i=0;i<4;i++)
+    {
+        NormalisableRange<float> range(0,20000,1);
+        range.setSkewForCentre(500);
+        p.add(std::make_unique<AudioParameterFloat>(ParameterID(layer(i)+"HighPass",1),names[i]+" High pass Hz",range,0.f));
+    }
     return p;
 }
 
@@ -162,13 +168,13 @@ struct Engine : AudioProcessor
     AudioFormatManager formats;
     std::array<Bank,16> banks;
     std::array<Voice,192> voices;
-    struct Strip { Param mute,solo,gain,pan,delay,drive,filter,send,synth,hz,sweep,length,fm,ratio; } strips[4];
+    struct Strip { Param mute,solo,gain,pan,delay,drive,filter,send,highPass,synth,hz,sweep,length,fm,ratio; } strips[4];
     struct Player { Param random,mute,solo,level,speed,pitchVar,gainVar,attack,release,bend,bendMs,start,end,trim; } players[16];
     Param master,rpm,jitter,charge,burst;
     Random random;
     double sr=48000, countdown=0;
     int held=-1, cursor=0, repeats=0;
-    float velocity=1, low[4][2]{};
+    float velocity=1, low[4][2]{}, bass[4][2]{};
     std::atomic<int> manual{0},revision{0};
     std::atomic<bool> pressed{false};
     std::atomic<float> meter[4]{};
@@ -192,7 +198,7 @@ struct Engine : AudioProcessor
         {
             auto l=layer(i);
             auto& s=strips[i];
-            s={p(l+"Mute"),p(l+"Solo"),p(l+"Gain"),p(l+"Pan"),p(l+"Delay"),p(l+"Drive"),p(l+"Filter"),p(l+"Send")};
+            s={p(l+"Mute"),p(l+"Solo"),p(l+"Gain"),p(l+"Pan"),p(l+"Delay"),p(l+"Drive"),p(l+"Filter"),p(l+"Send"),p(l+"HighPass")};
             if(i<3)
             {
                 s.synth=p(l+"Synth"); s.hz=p(l+"Hz"); s.sweep=p(l+"Sweep");
@@ -218,6 +224,7 @@ struct Engine : AudioProcessor
         for(auto& v:voices) v.active=false;
         for(auto& b:banks){ b.remaining=0; b.last=-1; }
         for(auto& row:low) row[0]=row[1]=0;
+        for(auto& row:bass) row[0]=row[1]=0;
         held=-1; countdown=0;
         reverb.reset();
     }
@@ -393,7 +400,7 @@ struct Engine : AudioProcessor
         int hit=manual.exchange(0);
         if(hit&1) event(60,1.f);
         if((hit&2) && !pressed) event(60,0);
-        float gain[4][2],drive[4],cut[4],peak[4]{};
+        float gain[4][2],drive[4],cut[4],hp[4],peak[4]{};
         int bus[4];
         bool solo=false;
         for(auto& s:strips) solo|=s.solo>0;
@@ -403,6 +410,8 @@ struct Engine : AudioProcessor
             float g=s.mute || (solo&&!s.solo)?0.f:Decibels::decibelsToGain(float(s.gain));
             gain[i][0]=g*jmin(1.f,1.f-s.pan); gain[i][1]=g*jmin(1.f,1.f+s.pan);
             cut[i]=s.filter>=22000?1.f:float(1-std::exp(-6.2831853*s.filter/sr));
+            double k=std::tan(MathConstants<double>::pi*jmin(0.49,double(s.highPass)/sr));
+            hp[i]=float(k/(1+k));
             drive[i]=s.drive>0?Decibels::decibelsToGain(float(s.drive)):0;
             bus[i]=getChannelCountOfBus(false,i+1)==2?getChannelIndexInProcessBlockBuffer(false,i+1,0):-1;
         }
@@ -437,8 +446,17 @@ struct Engine : AudioProcessor
                 for(int i=0;i<4;i++)
                     for(int ch=0;ch<2;ch++)
                     {
+                        auto& z=bass[i][ch];
+                        float input=mix[i][ch];
+                        if(hp[i]>0)
+                        {
+                            float delta=input-z;
+                            z+=2*hp[i]*delta;
+                            input=(1-hp[i])*delta;
+                        }
+                        else z=0;
                         auto& y=low[i][ch];
-                        y+=cut[i]*(mix[i][ch]-y);
+                        y+=cut[i]*(input-y);
                         float x=(drive[i]?std::tanh(y*drive[i]):y)*gain[i][ch];
                         peak[i]=jmax(peak[i],std::abs(x));
                         if(bus[i]>=0) dst[bus[i]+ch][t]=x;
@@ -666,7 +684,7 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
     ComboBox presets;
     Array<File> patches;
     TextButton fire{"FIRE"};
-    int current=1,selected=0,version=-1,drag=-1;
+    int current=1,selected=0,version=-1,drag=-1,playlist=-1;
     float levels[4]{};
     String status;
     const Colour bg{0xff292d36},card{0xff343945},dim{0xffb4bbca},ink{0xfff0f3f8},dark{0xff191c23};
@@ -720,7 +738,10 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
             if(name.startsWith("._")) continue;
             auto path=f.getRelativePathFrom(folder);
             if(std::any_of(words.begin(),words.end(),[&](const String& word){return !path.containsIgnoreCase(word);})) continue;
-            if(tag.isNotEmpty() && !f.getFullPathName().containsIgnoreCase(tag)) continue;
+            if(tag=="Bullets" && f.getParentDirectory().getFileName()!="Bullet Passbys") continue;
+            if(tag=="Retro" && !path.containsIgnoreCase("Retro Hollywood")) continue;
+            if(tag=="8-bit" && !name.removeCharacters(" _-").containsIgnoreCase("8bit")) continue;
+            if(tag!="Bullets" && tag!="Retro" && tag!="8-bit" && tag.isNotEmpty() && !path.containsIgnoreCase(tag)) continue;
             filtered.add(f);
         }
         samples.updateContent();samples.repaint();
@@ -869,29 +890,53 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
         }
         e.replace(i,std::move(b));
     }
-    void menu(int i)
+    void showPlaylist(int i)
     {
-        PopupMenu m;
-        const ScopedLock l(e.filesLock);
-        int n=0;
-        for(auto& c:e.banks[i].clips)
+        auto& clips=e.banks[i].clips;
+        int count=int(clips.size());
+        auto backdrop=new Label();
+        widgets.add(backdrop); addAndMakeVisible(backdrop);
+        backdrop->setBounds(getLocalBounds());
+        backdrop->setColour(Label::backgroundColourId,dark.withAlpha(0.8f));
+        auto line=[&](String text,int y,Colour colour){
+            auto row=new Label({},text);
+            widgets.add(row); addAndMakeVisible(row);
+            row->setBounds(225,y,990,54);
+            row->setBorderSize(BorderSize<int>(4,16,4,425));
+            row->setColour(Label::backgroundColourId,card);
+            row->setColour(Label::textColourId,colour);
+            row->setFont(FontOptions(15));
+            return row;
+        };
+        line(names[i/4].toUpperCase()+"   /   BANK "+String(i%4+1)+"   /   PLAYLIST     "+String(count)+" / 5",177,accents[i/4]);
+        button("ADD FILES",935,188,115,31,[this,i]{choose(i);})->setEnabled(count<5);
+        button("DONE",1060,188,140,31,[this]{e.audition({});playlist=-1;version=-1;});
+        for(int n=0;n<5;n++)
         {
-            ++n;
-            auto name=c->file.getFileName();
-            m.addItem(20+n,(c->data.getNumSamples()?"Replace   ":"Relink missing   ")+name);
-            m.addItem(n,"Remove   "+name);
+            int y=235+58*n;
+            String prefix=String(n+1)+"     ";
+            if(n>=count){line(prefix+"Empty",y,dim);continue;}
+            auto clip=clips[n];
+            bool ok=clip->data.getNumSamples()>0;
+            line(prefix+(ok?"":"MISSING    ")+clip->file.getFileName(),y,ok?ink:accents[2])->setTooltip(clip->file.getFullPathName());
+            auto move=[this,i,n](int step){
+                const ScopedLock lock(e.filesLock);
+                Bank b; b.clips=e.banks[i].clips;
+                if(n>=int(b.clips.size()) || n+step>=int(b.clips.size())) return;
+                if(step) std::swap(b.clips[n],b.clips[n+step]);
+                else b.clips.erase(b.clips.begin()+n);
+                e.audition({});
+                e.replace(i,std::move(b));
+            };
+            button("PLAY",797,y+11,66,32,[this,clip]{e.audition(clip);})->setEnabled(ok);
+            button("UP",869,y+11,49,32,[move]{move(-1);})->setEnabled(n>0);
+            button("DOWN",924,y+11,65,32,[move]{move(1);})->setEnabled(n+1<count);
+            button(ok?"REPLACE":"RELINK",995,y+11,100,32,[this,i,n]{choose(i,n);});
+            button("REMOVE",1101,y+11,99,32,[move]{move(0);});
         }
-        m.addItem(10,"Clear bank");
-        m.showMenuAsync({},[safe=SafePointer<Panel>(this),i](int id){
-            if(!safe || !id) return;
-            if(id>20){safe->choose(i,id-21);return;}
-            auto& engine=safe->e;
-            const ScopedLock lock(engine.filesLock);
-            Bank b; b.clips=engine.banks[i].clips;
-            if(id==10) b.clips.clear();
-            else if(id<=(int)b.clips.size()) b.clips.erase(b.clips.begin()+id-1);
-            engine.replace(i,std::move(b));
-        });
+        line(e.players[i].random?"Random playback":"Round robin   /   Plays from top to bottom",525,dim);
+        button("STOP",935,536,115,31,[this]{e.audition({});});
+        button("CLEAR BANK",1060,536,140,31,[this,i]{e.audition({});e.replace(i,{});})->setEnabled(count>0);
     }
     void rebuild()
     {
@@ -910,13 +955,15 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
             chooser->launchAsync(FileBrowserComponent::openMode|FileBrowserComponent::canSelectDirectories,
                 [this](const FileChooser& fc){if(fc.getResult().isDirectory()) scan(fc.getResult());});
         });
-        StringArray tags{"Firearms","SciFi","Foley","Kick","Passby","Retro","Thump","Pistol","Rifle","Energy","Whoosh","Tail","Mech","Impact","EMF"};
+        StringArray tags{"Firearms","SciFi","8-bit","Kick","Bullets","Retro","Thump","Pistol","Rifle","Energy","Whoosh","Tail","Mech","Impact","EMF"};
         for(int i=0;i<tags.size();i++)
         {
             auto key=tags[i];
             auto b=button(key.toUpperCase(),9+i%3*81,84+i/3*30,78,25,[this,key]{
                 tag=tag==key?String():key;filter();version=-1;
             });
+            if(key=="Bullets") b->setTooltip("Bullet pass-bys only");
+            if(key=="Retro") b->setTooltip("Hollywood gunshots and ricochets / 1930s and 1940s");
             if(tag==key) b->setColour(TextButton::buttonColourId,Colour(0xff717b92));
         }
         button("STOP",9,733,66,26,[this]{e.audition({});});
@@ -946,14 +993,14 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
             button("S",x+53,414,26,22,{},l+"Solo");
             dial(l+"Send","REVERB",x,444,51,dim,40);
             dial(l+"Pan","PAN",x+52,444,50,dim,40);
-            for(int j=0;j<2;j++)
+            for(int j=0;j<3;j++)
             {
                 auto fx=new Slider(Slider::LinearHorizontal,Slider::NoTextBox);
-                widgets.add(fx);addAndMakeVisible(fx);fx->setBounds(x+2,511+27*j,98,22);
-                fx->setName(j?"LPF":"DRIVE");
+                widgets.add(fx);addAndMakeVisible(fx);fx->setBounds(x+2,505+23*j,98,21);
+                fx->setName(j==2?"HPF":j?"LPF":"DRIVE");
                 fx->setColour(Slider::trackColourId,accents[i]);
                 fx->setPopupDisplayEnabled(true,false,this);
-                sliders.add(new State::SliderAttachment(e.state,l+(j?"Filter":"Drive"),*fx));
+                sliders.add(new State::SliderAttachment(e.state,l+(j==2?"HighPass":j?"Filter":"Drive"),*fx));
             }
         }
         for(int i=0;i<4;i++)
@@ -962,7 +1009,7 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
             int y=80+i*124,j=current*4+i;
             auto k=bank(j);
             button("+",523,y+4,25,22,[this,j]{choose(j);});
-            button("...",551,y+4,27,22,[this,j]{menu(j);});
+            button("...",551,y+4,27,22,[this,j]{selected=j%4;playlist=j;version=-1;});
             button("TRIM",592,y+93,63,22,{},k+"Trim");
             button("RND",714,y+93,63,22,{},k+"Random");
             button("M",831,y+28,25,23,{},k+"Mute");
@@ -978,9 +1025,10 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
         if(edit)
         {
             dial(l+"Delay","OFFSET ms",285,628,110,colour,78);
-            dial(l+"Filter","LOW PASS",413,628,110,colour,78);
-            dial(l+"Drive","DRIVE",541,628,110,colour,78);
-            dial(l+"Send","REVERB",669,628,110,colour,78);
+            dial(l+"HighPass","HIGH PASS",399,628,110,colour,78);
+            dial(l+"Filter","LOW PASS",513,628,110,colour,78);
+            dial(l+"Drive","DRIVE",627,628,110,colour,78);
+            dial(l+"Send","REVERB",741,628,110,colour,78);
         }
         else if(current<3)
         {
@@ -994,6 +1042,7 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
             button("LOAD IR",452,690,105,30,[this]{choose(-2);});
             button("CLEAR",566,690,94,30,[this]{e.setIR({});});
         }
+        if(playlist>=0) showPlaylist(playlist);
         repaint();
     }
     void timerCallback() override
