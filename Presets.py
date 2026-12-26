@@ -1,13 +1,18 @@
 from pathlib import Path
 import os
+import sys
 import xml.etree.ElementTree as ET
 
-root = Path(r"Z:\SKII BANKS")
+root = Path(os.environ.get("SKII_BANKS", r"Z:\SKII BANKS"))
 packs = root / "FOLEY-OUT/PACKS"
 real = packs / "KROTOS/Krotos Weapons SFX Library WAV/Real-world Weapons"
 scifi = packs / "KROTOS/Krotos Sci-Fi Weapons SFX Library WAV/SciFi Weapons"
 soundly = packs / "SOUNDLY"
 output = Path(os.environ["APPDATA"]) / "SKII/Shooter 02/Presets"
+bundle = "--bundle" in sys.argv
+files = {}
+if bundle:
+    output = Path(__file__).resolve().parent / "build/Presets"
 
 
 class Patch:
@@ -19,8 +24,12 @@ class Patch:
     def bank(self, index, folder, pattern, level, **params):
         paths = sorted(folder.glob(pattern))
         if not 1 <= len(paths) <= 5:
-            raise ValueError((pattern, len(paths)))
+            raise ValueError((folder, pattern, len(paths)))
         key = f"B{index}_"
+        if bundle:
+            for path in paths:
+                files[path] = Path("Samples") / path.parent.relative_to(root)
+            paths = [path.relative_to(root) for path in paths]
         self.xml.set(key, "|".join(map(str, paths)))
         self.values[key+"Level"] = level
         self.values.update({key+k: v for k, v in params.items()})
@@ -32,6 +41,8 @@ class Patch:
         path = output / (self.xml.get("title") + ".krz")
         ET.indent(self.xml)
         ET.ElementTree(self.xml).write(path, encoding="utf-8")
+        if bundle:
+            files[path] = Path("Presets")
         print(path.name)
 
 
@@ -181,3 +192,8 @@ def protocol():
 if __name__ == "__main__":
     factory()
     protocol()
+    if bundle:
+        with (output.parent / "Factory.iss").open("w", encoding="utf-8-sig") as manifest:
+            for source, folder in sorted(files.items()):
+                flags = "onlyifdoesntexist uninsneveruninstall" if source.suffix == ".krz" else "ignoreversion"
+                print(f'Source: "{source}"; DestDir: "{{userappdata}}\\SKII\\Shooter 02\\{folder}"; Flags: {flags}', file=manifest)

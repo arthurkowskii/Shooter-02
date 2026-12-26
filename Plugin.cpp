@@ -10,6 +10,12 @@ const Colour accents[] { Colour(0xffffd247), Colour(0xff8276ee), Colour(0xffff65
 String layer(int i) { return "L" + String(i) + "_"; }
 String bank(int i) { return "B" + String(i) + "_"; }
 File library() { return File::getSpecialLocation(File::userApplicationDataDirectory).getChildFile("SKII/Shooter 02/Presets"); }
+File samplesDir() { return library().getSiblingFile("Samples"); }
+File defaultFolder()
+{
+    auto dir=samplesDir();
+    return dir.isDirectory()?dir:File("Z:\\SKII BANKS\\FOLEY-OUT\\PACKS\\KROTOS");
+}
 
 State::ParameterLayout layout()
 {
@@ -255,7 +261,8 @@ struct Engine : AudioProcessor
         for(int i=0;i<16;i++)
         {
             StringArray paths;
-            for(auto& c:banks[i].clips) paths.add(c->file.getFullPathName());
+            for(auto& c:banks[i].clips)
+                paths.add(c->file.isAChildOf(samplesDir()) ? c->file.getRelativePathFrom(samplesDir()) : c->file.getFullPathName());
             tree.setProperty(bank(i),paths.joinIntoString("|"),nullptr);
         }
         return tree;
@@ -272,8 +279,16 @@ struct Engine : AudioProcessor
         std::array<Bank,16> incoming;
         for(int i=0;i<16;i++)
             for(auto path:StringArray::fromTokens(t[bank(i)].toString(),"|",""))
-                if(File::isAbsolutePath(path) && incoming[i].clips.size()<5)
-                    incoming[i].clips.push_back(decode(File(path)));
+                if(path.isNotEmpty() && incoming[i].clips.size()<5)
+                {
+                    auto file=File::isAbsolutePath(path)?File(path):samplesDir().getChildFile(path);
+                    if(path.startsWithIgnoreCase("Z:\\SKII BANKS\\") && !file.existsAsFile())
+                    {
+                        auto local=samplesDir().getChildFile(path.fromFirstOccurrenceOf("Z:\\SKII BANKS\\",false,true));
+                        if(local.existsAsFile()) file=local;
+                    }
+                    incoming[i].clips.push_back(decode(file));
+                }
         const ScopedLock lock(filesLock);
         const ScopedLock audio(getCallbackLock());
         reset();
@@ -600,7 +615,7 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
     ListBox samples{"Samples",this};
     Array<File> sources,filtered;
     String tag;
-    File folder{"Z:\\SKII BANKS\\FOLEY-OUT\\PACKS\\KROTOS"};
+    File folder=defaultFolder();
     int scale=500;
     bool edit=false;
     RangedAudioParameter* gesture=nullptr;
@@ -743,7 +758,7 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
         auto dir=library();
         if(save) dir.createDirectory();
         chooser=std::make_unique<FileChooser>(save?"Save preset":index==-2?"Load impulse response":"Add samples",
-            save?dir:File("Z:\\SKII BANKS\\FOLEY-OUT"),save?"*.krz":"*.wav;*.aif;*.aiff;*.flac",save);
+            save?dir:folder,save?"*.krz":"*.wav;*.aif;*.aiff;*.flac",save);
         chooser->launchAsync(FileBrowserComponent::canSelectFiles | (save?
             FileBrowserComponent::saveMode|FileBrowserComponent::warnAboutOverwriting:
             FileBrowserComponent::openMode|(index>=0?FileBrowserComponent::canSelectMultipleItems:0)),
@@ -852,7 +867,7 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
             int count=patches.size();
             if(count) presets.setSelectedItemIndex((presets.getSelectedItemIndex()+n+count)%count);
         });
-        button("LIBRARY",9,47,117,27,[this]{scan(File("Z:\\SKII BANKS\\FOLEY-OUT\\PACKS\\KROTOS"));});
+        button("LIBRARY",9,47,117,27,[this]{scan(defaultFolder());});
         button("FOLDER...",132,47,117,27,[this]{
             chooser=std::make_unique<FileChooser>("Browse sample folder",folder);
             chooser->launchAsync(FileBrowserComponent::openMode|FileBrowserComponent::canSelectDirectories,
