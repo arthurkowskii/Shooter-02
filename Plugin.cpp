@@ -11,10 +11,15 @@ String layer(int i) { return "L" + String(i) + "_"; }
 String bank(int i) { return "B" + String(i) + "_"; }
 File library() { return File::getSpecialLocation(File::userApplicationDataDirectory).getChildFile("SKII/Shooter 02/Presets"); }
 File samplesDir() { return library().getSiblingFile("Samples"); }
-File defaultFolder()
+File resolveSample(const String& path)
 {
-    auto dir=samplesDir();
-    return dir.isDirectory()?dir:File("Z:\\SKII BANKS\\FOLEY-OUT\\PACKS\\KROTOS");
+    if(path.isEmpty()) return {};
+    if(path.startsWithIgnoreCase("Z:\\SKII BANKS\\"))
+    {
+        auto local=samplesDir().getChildFile(path.fromFirstOccurrenceOf("Z:\\SKII BANKS\\",false,true));
+        if(local.existsAsFile()) return local;
+    }
+    return File::isAbsolutePath(path)?File(path):samplesDir().getChildFile(path);
 }
 
 State::ParameterLayout layout()
@@ -83,7 +88,24 @@ struct Clip
 struct Bank
 {
     std::vector<std::shared_ptr<Clip>> clips;
-    int next=0;
+    int order[5]{},remaining=0,last=-1;
+    int pick(Random& rng,bool shuffle)
+    {
+        int n=int(clips.size());
+        if(!shuffle)
+        {
+            remaining=0;
+            return last=(last+1)%n;
+        }
+        if(!remaining)
+        {
+            remaining=n;
+            for(int k=0;k<n;k++) order[k]=k;
+            for(int k=n-1;k>0;k--) std::swap(order[k],order[rng.nextInt(k+1)]);
+            if(n>1 && order[n-1]==last) std::swap(order[n-1],order[rng.nextInt(n-1)]);
+        }
+        return last=order[--remaining];
+    }
 };
 struct Voice
 {
@@ -145,7 +167,7 @@ struct Engine : AudioProcessor
     Param master,rpm,jitter,charge,burst;
     Random random;
     double sr=48000, countdown=0;
-    int held=-1, cursor=0;
+    int held=-1, cursor=0, repeats=0;
     float velocity=1, low[4][2]{};
     std::atomic<int> manual{0},revision{0};
     std::atomic<bool> pressed{false};
@@ -194,7 +216,7 @@ struct Engine : AudioProcessor
     void reset() override
     {
         for(auto& v:voices) v.active=false;
-        for(auto& b:banks) b.next=0;
+        for(auto& b:banks){ b.remaining=0; b.last=-1; }
         for(auto& row:low) row[0]=row[1]=0;
         held=-1; countdown=0;
         reverb.reset();
@@ -257,7 +279,8 @@ struct Engine : AudioProcessor
         const ScopedLock lock(filesLock);
         auto tree=state.copyState();
         tree.setProperty("title",title,nullptr);
-        tree.setProperty("ir",irPath,nullptr);
+        auto ir=resolveSample(irPath);
+        tree.setProperty("ir",ir.isAChildOf(samplesDir())?ir.getRelativePathFrom(samplesDir()):irPath,nullptr);
         for(int i=0;i<16;i++)
         {
             StringArray paths;
@@ -281,13 +304,7 @@ struct Engine : AudioProcessor
             for(auto path:StringArray::fromTokens(t[bank(i)].toString(),"|",""))
                 if(path.isNotEmpty() && incoming[i].clips.size()<5)
                 {
-                    auto file=File::isAbsolutePath(path)?File(path):samplesDir().getChildFile(path);
-                    if(path.startsWithIgnoreCase("Z:\\SKII BANKS\\") && !file.existsAsFile())
-                    {
-                        auto local=samplesDir().getChildFile(path.fromFirstOccurrenceOf("Z:\\SKII BANKS\\",false,true));
-                        if(local.existsAsFile()) file=local;
-                    }
-                    incoming[i].clips.push_back(decode(file));
+                    incoming[i].clips.push_back(decode(resolveSample(path)));
                 }
         const ScopedLock lock(filesLock);
         const ScopedLock audio(getCallbackLock());
@@ -295,7 +312,7 @@ struct Engine : AudioProcessor
         banks.swap(incoming);
         state.replaceState(tree);
         title=t.getProperty("title","Init").toString();
-        setIR(t["ir"].toString());
+        setIR(resolveSample(t["ir"].toString()).getFullPathName());
     }
     void getStateInformation(MemoryBlock& out) override { copyXmlToBinary(*snapshot().createXml(),out); }
     void setStateInformation(const void* ptr,int size) override
@@ -310,9 +327,18 @@ struct Engine : AudioProcessor
         v={}; v.active=true; v.layer=i; v.wait=wait; v.gain=gain;
         return v;
     }
+    double interval()
+    {
+        double ms=60000.0/rpm;
+        return sr*0.001*(ms+(random.nextFloat()*2-1)*jmin(ms*0.15,double(jitter)));
+    }
     void trigger(int note,float vel)
     {
         auto vary=[&](){return random.nextFloat()*2-1;};
+        bool automatic=held>=0;
+        float drift=repeats/8.f;
+        float pitch=repeats?std::exp2((0.16f*vary()-0.3f*drift)/12.f):1.f;
+        if(repeats) vel*=Decibels::decibelsToGain(-0.8f+0.55f*vary());
         for(int i=0;i<4;i++)
         {
             if(note!=60 && note!=61+i) continue;
@@ -323,8 +349,8 @@ struct Engine : AudioProcessor
             if(!solo && i<3 && s.synth>0)
             {
                 auto& v=allocate(i,wait,vel*s.synth);
-                v.step=MathConstants<double>::twoPi*s.hz/sr;
-                v.end=int(sr*0.001*s.length);
+                v.step=MathConstants<double>::twoPi*s.hz*pitch/sr;
+                v.end=int(sr*0.001*s.length*(1.f-0.08f*drift));
                 v.bend=s.sweep; v.time=v.end*0.55f; v.fm=s.fm; v.ratio=s.ratio;
             }
             for(int j=i*4;j<i*4+4;j++)
@@ -332,15 +358,22 @@ struct Engine : AudioProcessor
                 auto& b=banks[j]; auto& p=players[j];
                 int n=(int)b.clips.size();
                 if(!n || p.mute || (solo && !p.solo)) continue;
-                int index=p.random?random.nextInt(n):b.next;
-                b.next=(index+1)%n;
+                int index=b.pick(random,automatic || p.random);
                 auto c=b.clips[index].get();
                 int len=c->data.getNumSamples();
                 if(!len || p.start>=p.end) continue;
                 auto& v=allocate(i,wait,vel*Decibels::decibelsToGain(p.level+vary()*p.gainVar));
                 v.clip=c; v.pos=(p.trim?c->onset:0)+len*0.01*p.start; v.end=int(len*0.01*p.end);
-                v.step=c->rate/sr*p.speed*std::exp2(vary()*p.pitchVar/12.0);
+                v.step=c->rate/sr*p.speed*pitch*std::exp2(vary()*p.pitchVar/12.0);
                 v.attack=float(sr*0.001*p.attack); v.fade=float(sr*0.001*p.release);
+                if(repeats)
+                {
+                    v.gain*=Decibels::decibelsToGain(0.85f*vary()+(i==3?1.2f*drift:0.f));
+                    if(v.attack>0 && v.end>v.pos+1)
+                        v.pos+=random.nextFloat()*jmin(c->rate*0.0006,(v.end-v.pos-1)*0.05);
+                    v.attack*=1.f+0.12f*vary();
+                    v.fade*=1.f+0.15f*vary();
+                }
                 v.bend=p.bend; v.time=float(sr*0.001*p.bendMs);
             }
         }
@@ -349,8 +382,9 @@ struct Engine : AudioProcessor
     {
         if(note<60 || note>64) return;
         if(vel<=0){ if(note==held) held=-1; return; }
+        held=burst?note:-1; velocity=vel; repeats=0;
         trigger(note,vel);
-        held=burst?note:-1; velocity=vel; countdown=sr*60/rpm;
+        if(held>=0) countdown=interval();
     }
     void processBlock(AudioBuffer<float>& out,MidiBuffer& midi) override
     {
@@ -391,7 +425,12 @@ struct Engine : AudioProcessor
                     if(type==176 && (m.data[1]==123 || m.data[1]==120)) reset();
                 }
                 if(!burst) held=-1;
-                if(held>=0 && countdown<=0){trigger(held,velocity);countdown+=sr*60/rpm;}
+                if(held>=0 && countdown<=0)
+                {
+                    repeats=jmin(8,repeats+1);
+                    trigger(held,velocity);
+                    countdown+=interval();
+                }
                 --countdown;
                 float mix[4][2]{};
                 for(auto& v:voices) if(v.active) v.render(mix[v.layer][0],mix[v.layer][1]);
@@ -615,7 +654,7 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
     ListBox samples{"Samples",this};
     Array<File> sources,filtered;
     String tag;
-    File folder=defaultFolder();
+    File folder=samplesDir();
     int scale=500;
     bool edit=false;
     RangedAudioParameter* gesture=nullptr;
@@ -663,11 +702,6 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
         tag.clear(); search.clear();version=-1;
         jobs.addJob([safe=SafePointer<Panel>(this),dir]{
             auto files=dir.findChildFiles(File::findFiles,true,"*.wav;*.aif;*.aiff;*.flac",File::FollowSymlinks::no);
-            if(dir==File("Z:\\SKII BANKS\\FOLEY-OUT\\PACKS\\KROTOS"))
-            {
-                files.addArray(File("Z:\\SKII BANKS\\FOLEY-OUT\\PACKS\\SOUNDLY").findChildFiles(File::findFiles,false,"*.wav"));
-                files.addArray(File("Z:\\SKII BANKS\\FOLEY_SKII").findChildFiles(File::findFiles,false,"*.wav"));
-            }
             files.sort();
             MessageManager::callAsync([safe,dir,files=std::move(files)]{
                 if(safe && safe->folder==dir){safe->sources=files;safe->filter();}
@@ -678,11 +712,14 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
     {
         samples.deselectAllRows();
         filtered.clearQuick();
-        auto query=search.getText().trim();
+        auto words=StringArray::fromTokens(search.getText()," _-","");
+        words.removeEmptyStrings();
         for(auto& f:sources)
         {
             auto name=f.getFileName();
-            if(name.startsWith("._") || (query.isNotEmpty() && !name.containsIgnoreCase(query))) continue;
+            if(name.startsWith("._")) continue;
+            auto path=f.getRelativePathFrom(folder);
+            if(std::any_of(words.begin(),words.end(),[&](const String& word){return !path.containsIgnoreCase(word);})) continue;
             if(tag.isNotEmpty() && !f.getFullPathName().containsIgnoreCase(tag)) continue;
             filtered.add(f);
         }
@@ -867,13 +904,13 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
             int count=patches.size();
             if(count) presets.setSelectedItemIndex((presets.getSelectedItemIndex()+n+count)%count);
         });
-        button("LIBRARY",9,47,117,27,[this]{scan(defaultFolder());});
+        button("LIBRARY",9,47,117,27,[this]{scan(samplesDir());});
         button("FOLDER...",132,47,117,27,[this]{
             chooser=std::make_unique<FileChooser>("Browse sample folder",folder);
             chooser->launchAsync(FileBrowserComponent::openMode|FileBrowserComponent::canSelectDirectories,
                 [this](const FileChooser& fc){if(fc.getResult().isDirectory()) scan(fc.getResult());});
         });
-        StringArray tags{"Weapons","Sci-Fi","Foley","Burst","Single","Shotgun","Auto","Pistol","Rifle","Near","Mid","Far","Mech","Impact","EMF"};
+        StringArray tags{"Firearms","SciFi","Foley","Kick","Passby","Retro","Thump","Pistol","Rifle","Energy","Whoosh","Tail","Mech","Impact","EMF"};
         for(int i=0;i<tags.size();i++)
         {
             auto key=tags[i];
