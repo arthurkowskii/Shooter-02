@@ -2,6 +2,7 @@
 #include <juce_dsp/juce_dsp.h>
 #include <array>
 #include <cmath>
+#include <map>
 using namespace juce;
 using State = AudioProcessorValueTreeState;
 constexpr int layers = 4;
@@ -11,6 +12,7 @@ String layer(int i) { return "L" + String(i) + "_"; }
 String bank(int i) { return "B" + String(i) + "_"; }
 File library() { return File::getSpecialLocation(File::userApplicationDataDirectory).getChildFile("SKII/Shooter 02/Presets"); }
 File samplesDir() { return library().getSiblingFile("Samples"); }
+File subLibrary(int i) { return library().getSiblingFile("Subpresets").getChildFile(names[i]); }
 File resolveSample(const String& path)
 {
     if(path.isEmpty()) return {};
@@ -196,7 +198,7 @@ struct Engine : AudioProcessor
     std::atomic<int> manual{0},revision{0};
     std::atomic<bool> pressed{false};
     std::atomic<float> meter[4]{};
-    String title="Init", irPath;
+    String title="Init", irPath, subTitles[4];
     dsp::Convolution reverb;
     AudioBuffer<float> wet;
     bool irReady=false;
@@ -336,6 +338,7 @@ struct Engine : AudioProcessor
         const ScopedLock lock(filesLock);
         auto tree=state.copyState();
         tree.setProperty("title",title,nullptr);
+        for(int i=0;i<4;i++) tree.setProperty(layer(i)+"Title",subTitles[i],nullptr);
         auto ir=resolveSample(irPath);
         tree.setProperty("ir",ir.isAChildOf(samplesDir())?ir.getRelativePathFrom(samplesDir()):irPath,nullptr);
         for(int i=0;i<16;i++)
@@ -351,6 +354,80 @@ struct Engine : AudioProcessor
         }
         return tree;
     }
+    static bool belongsTo(int i,const String& id)
+    {
+        if(id.startsWith(layer(i))) return id!=layer(i)+"Mute" && id!=layer(i)+"Solo";
+        if(i==3 && id=="TailDuck") return true;
+        for(int j=i*4;j<i*4+4;j++) if(id.startsWith(bank(j))) return true;
+        return false;
+    }
+    static ValueTree subPreset(const ValueTree& source,int i)
+    {
+        ValueTree t("ShooterLayer");
+        t.setProperty("engine",names[i],nullptr);
+        if(i==3) t.setProperty("ir",source["ir"],nullptr);
+        for(int j=i*4;j<i*4+4;j++)
+        {
+            t.setProperty(bank(j),source[bank(j)],nullptr);
+            t.setProperty(bank(j)+"Clips",source[bank(j)+"Clips"],nullptr);
+        }
+        for(auto row:source)
+            if(belongsTo(i,row["id"].toString())) t.appendChild(row.createCopy(),nullptr);
+        return t;
+    }
+    Bank readBank(const ValueTree& t,int i)
+    {
+        Bank result;
+        auto edits=StringArray::fromTokens(t[bank(i)+"Clips"].toString(),"|","");
+        for(auto path:StringArray::fromTokens(t[bank(i)].toString(),"|",""))
+            if(path.isNotEmpty() && result.clips.size()<5)
+            {
+                auto clip=decode(resolveSample(path));
+                auto fields=StringArray::fromTokens(edits[(int)result.clips.size()],",","");
+                if(fields.size()==4 && fields[1].getIntValue()>0)
+                    clip->setBounds(fields[0].getIntValue(),fields[1].getIntValue(),fields[2].getIntValue(),fields[3].getIntValue());
+                result.clips.push_back(std::move(clip));
+            }
+        return result;
+    }
+    bool loadSub(int i,const ValueTree& t,const String& name)
+    {
+        if(!isPositiveAndBelow(i,layers) || !t.hasType("ShooterLayer") || t["engine"].toString()!=names[i]) return false;
+        if(!t.getChildWithProperty("id",layer(i)+"Gain").hasProperty("value")) return false;
+        std::array<Bank,4> incoming;
+        for(int n=0;n<4;n++)
+        {
+            auto k=bank(4*i+n);
+            if(!t.hasProperty(k) || !t.hasProperty(k+"Clips") || t[k].toString().retainCharacters("|").length()>=5) return false;
+            incoming[n]=readBank(t,4*i+n);
+            for(auto& c:incoming[n].clips) if(!c->data.getNumSamples()) return false;
+        }
+        auto ir=resolveSample(t["ir"].toString());
+        if(i==3 && ir!=File() && !ir.existsAsFile()) return false;
+        const ScopedLock lock(filesLock);
+        const ScopedLock audio(getCallbackLock());
+        for(auto& v:voices) if(v.layer==i) v.active=false;
+        if(previewBank>=4*i && previewBank<4*i+4) audition({});
+        for(int n=0;n<4;n++) std::swap(banks[4*i+n],incoming[n]);
+        low[i][0]=low[i][1]=bass[i][0]=bass[i][1]=0;
+        for(auto row:defaults)
+        {
+            auto id=row["id"].toString();
+            if(!belongsTo(i,id)) continue;
+            auto value=t.getChildWithProperty("id",id).getProperty("value",row["value"]);
+            auto param=state.getParameter(id);
+            param->setValueNotifyingHost(param->convertTo0to1(float(value)));
+        }
+        subTitles[i]=name;
+        if(i==3)
+        {
+            reduction=0;
+            reverb.reset();
+            setIR(ir.getFullPathName());
+        }
+        else ++revision;
+        return true;
+    }
     void restore(ValueTree t)
     {
         if(!t.hasType("Shooter02")) return;
@@ -361,19 +438,7 @@ struct Engine : AudioProcessor
             if(dest.isValid()) dest.setProperty("value",row["value"],nullptr);
         }
         std::array<Bank,16> incoming;
-        for(int i=0;i<16;i++)
-        {
-            auto edits=StringArray::fromTokens(t[bank(i)+"Clips"].toString(),"|","");
-            for(auto path:StringArray::fromTokens(t[bank(i)].toString(),"|",""))
-                if(path.isNotEmpty() && incoming[i].clips.size()<5)
-                {
-                    auto clip=decode(resolveSample(path));
-                    auto fields=StringArray::fromTokens(edits[(int)incoming[i].clips.size()],",","");
-                    if(fields.size()==4 && fields[1].getIntValue()>0)
-                        clip->setBounds(fields[0].getIntValue(),fields[1].getIntValue(),fields[2].getIntValue(),fields[3].getIntValue());
-                    incoming[i].clips.push_back(std::move(clip));
-                }
-        }
+        for(int i=0;i<16;i++) incoming[i]=readBank(t,i);
         const ScopedLock lock(filesLock);
         const ScopedLock audio(getCallbackLock());
         reset();
@@ -382,6 +447,7 @@ struct Engine : AudioProcessor
         banks.swap(incoming);
         state.replaceState(tree);
         title=t.getProperty("title","Init").toString();
+        for(int i=0;i<4;i++) subTitles[i]=t[layer(i)+"Title"].toString();
         setIR(resolveSample(t["ir"].toString()).getFullPathName());
     }
     void getStateInformation(MemoryBlock& out) override { copyXmlToBinary(*snapshot().createXml(),out); }
@@ -751,6 +817,7 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
     TextEditor search;
     ListBox samples{"Samples",this};
     Array<File> sources,filtered;
+    std::map<String,String> categories;
     StringArray activeTags;
     bool matchAll=true;
     File folder=samplesDir();
@@ -779,8 +846,9 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
     OwnedArray<State::SliderAttachment> sliders;
     OwnedArray<State::ButtonAttachment> buttons;
     std::unique_ptr<FileChooser> chooser;
-    ComboBox presets;
-    Array<File> patches;
+    ComboBox presets,subPresets;
+    Array<File> patches,subPatches;
+    static constexpr int bankTop=112,bankHeight=116;
     TextButton fire{"FIRE"};
     int current=1,selected=0,version=-1,drag=-1,playlist=-1;
     float levels[4]{};
@@ -791,17 +859,20 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
         setSize(1440,768);
         setLookAndFeel(&skin);
         addAndMakeVisible(presets); presets.setBounds(437,4,451,28);
-        addAndMakeVisible(search);search.setBounds(9,240,240,29);
-        search.setTextToShowWhenEmpty("Search: retro rifle, 8bit...",dim);
-        search.onTextChange=[this]{
-            auto first=search.getText().trim().upToFirstOccurrenceOf(" ",false,false);
-            if(!activeTags.isEmpty() && first.equalsIgnoreCase("retro"))
+        addAndMakeVisible(subPresets);subPresets.setBounds(302,81,397,26);
+        subPresets.onChange=[this]{
+            int n=subPresets.getSelectedItemIndex();
+            if(isPositiveAndBelow(n,subPatches.size()))
             {
-                activeTags.clear();version=-1;
+                auto file=subPatches[n];
+                auto xml=parseXML(file);
+                applySub(xml?ValueTree::fromXml(*xml):ValueTree(),file.getFileNameWithoutExtension());
             }
-            filter();
         };
-        addAndMakeVisible(samples);samples.setBounds(5,303,250,423);
+        addAndMakeVisible(search);search.setBounds(9,311,240,29);
+        search.setTextToShowWhenEmpty("Search: tail rifle, retro, far...",dim);
+        search.onTextChange=[this]{filter();};
+        addAndMakeVisible(samples);samples.setBounds(5,374,250,352);
         samples.setRowHeight(25); samples.setColour(ListBox::backgroundColourId,bg);
         samples.setMultipleSelectionEnabled(false);
         scan(folder);
@@ -825,27 +896,58 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
         activeTags.clear(); search.clear();version=-1;
         jobs.addJob([safe=SafePointer<Panel>(this),dir]{
             auto files=dir.findChildFiles(File::findFiles,true,"*.wav;*.aif;*.aiff;*.flac",File::FollowSymlinks::no);
+            auto root=samplesDir();
+            std::map<String,String> index;
+            if(dir==root || dir.isAChildOf(root))
+            {
+                StringArray lines;
+                root.getSiblingFile("Catalog.tsv").readLines(lines);
+                for(auto& line:lines)
+                {
+                    auto key=line.upToFirstOccurrenceOf("\t",false,false);
+                    auto rest=line.fromFirstOccurrenceOf("\t",false,false);
+                    auto original=rest.fromFirstOccurrenceOf("\t",false,false);
+                    if(key.isEmpty() || rest.isEmpty()) continue;
+                    auto tags=rest.upToFirstOccurrenceOf("\t",false,false);
+                    if(dir==root && original.isNotEmpty() && root.getChildFile(original).existsAsFile())
+                        tags.clear();
+                    index.emplace(root.getChildFile(key).getFullPathName(),tags);
+                }
+            }
             files.sort();
-            MessageManager::callAsync([safe,dir,files=std::move(files)]{
-                if(safe && safe->folder==dir){safe->sources=files;safe->filter();}
+            MessageManager::callAsync([safe,dir,files=std::move(files),index=std::move(index)]() mutable {
+                if(safe && safe->folder==dir)
+                {
+                    safe->sources=std::move(files);
+                    safe->categories=std::move(index);
+                    safe->filter();
+                }
             });
         });
     }
-    static bool matches(const String& key,const String& path,const String& name)
+    static bool matches(String key,const String& tags,const String& name,bool category)
     {
-        if(key.equalsIgnoreCase("bullets")) return path.containsIgnoreCase("Bullet Passbys");
-        if(key.equalsIgnoreCase("retro")) return path.containsIgnoreCase("Retro Hollywood");
-        if(key.equalsIgnoreCase("8-bit") || key.equalsIgnoreCase("8bit"))
-            return name.removeCharacters(" _-").containsIgnoreCase("8bit");
-        if(key.equalsIgnoreCase("firearms") && path.containsIgnoreCase("Retro Hollywood")) return true;
-        if(key.equalsIgnoreCase("mech") && (name.containsIgnoreCase("cocking") || name.containsIgnoreCase("reload"))) return true;
-        return path.containsIgnoreCase(key);
+        key=key.toLowerCase();
+        if(key=="8-bit") key="8bit";
+        if(key=="tails") key="tail";
+        if(key=="reflections") key="reflection";
+        if(tags.containsWholeWord(key)) return true;
+        if(!category && key.containsAnyOf("-0123456789") && key!="8bit")
+            return name.removeCharacters(" _-").containsIgnoreCase(key.removeCharacters(" _-"));
+        if(tags.isEmpty())
+        {
+            if(key=="tail") return !name.containsIgnoreCase("no tail") && name.containsWholeWordIgnoreCase("tail");
+            if(key=="8bit") return name.removeCharacters(" _-").containsIgnoreCase(key);
+            return category?name.containsWholeWordIgnoreCase(key):name.containsIgnoreCase(key);
+        }
+        static const String reserved=" tail acoustic designed reflection ir firearms onset body thump impact kick whoosh bullets ricochet pistol rifle shotgun mech retro scifi 8bit energy emf metal explosion texture bass bright near mid far indoor outdoor short long multi ";
+        return !category && !reserved.contains(" "+key+" ") && name.containsIgnoreCase(key);
     }
     void filter()
     {
         samples.deselectAllRows();
         filtered.clearQuick();
-        auto words=StringArray::fromTokens(search.getText().replace("8-bit","8bit",true)," _-","");
+        auto words=StringArray::fromTokens(search.getText().replace("8-bit","8bit",true)," _","");
         words.removeEmptyStrings();
         if(!status.startsWith("Rendering")) status.clear();
         auto root=samplesDir();
@@ -857,9 +959,11 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
             if(name.startsWith("._")) continue;
             if(hasEdits && f.getParentDirectory()==clean.getParentDirectory() && (name.startsWithChar('R') || name.startsWithChar('G'))
                && name.substring(1,3).containsOnly("0123456789") && name.substring(3,4)=="-") continue;
-            auto path=f.getRelativePathFrom(f.isAChildOf(root)?root:folder);
-            auto test=[&](const String& key){return matches(key,path,name);};
-            if(!std::all_of(words.begin(),words.end(),test)) continue;
+            auto it=categories.find(f.getFullPathName());
+            if(it!=categories.end() && it->second.isEmpty()) continue;
+            auto tags=it==categories.end()?String():it->second;
+            auto test=[&](const String& key){return matches(key,tags,name,true);};
+            if(!std::all_of(words.begin(),words.end(),[&](const String& key){return matches(key,tags,name,false);})) continue;
             if(!activeTags.isEmpty() && !(matchAll?std::all_of(activeTags.begin(),activeTags.end(),test)
                                                   :std::any_of(activeTags.begin(),activeTags.end(),test))) continue;
             filtered.add(f);
@@ -874,7 +978,13 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
         g.setColour(active?ink:Colour(0xffd2d7e1));g.setFont(FontOptions(13));
         g.drawText(filtered[row].getFileName(),8,0,w-14,h,Justification::centredLeft);
     }
-    String getTooltipForRow(int row) override {return filtered[row].getFullPathName();}
+    String getTooltipForRow(int row) override
+    {
+        if(!isPositiveAndBelow(row,filtered.size())) return {};
+        auto path=filtered[row].getFullPathName();
+        auto it=categories.find(path);
+        return it==categories.end()?path:it->second+"\n"+path;
+    }
     var getDragSourceDescription(const SparseSet<int>& rows) override
     {
         return rows.size()?var(filtered[rows[0]].getFullPathName()):var();
@@ -898,11 +1008,53 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
     }
     void refresh()
     {
+        const ScopedLock l(e.filesLock);
         patches=library().findChildFiles(File::findFiles,true,"*.krz");
         patches.sort();
         presets.clear(dontSendNotification);
         for(int i=0;i<patches.size();i++) presets.addItem(patches[i].getFileNameWithoutExtension(),i+1);
         presets.setText(e.title,dontSendNotification);
+        subPatches=subLibrary(current).findChildFiles(File::findFiles,false,"*.krzl");
+        subPatches.sort();
+        subPresets.clear(dontSendNotification);
+        for(int i=0;i<subPatches.size();i++) subPresets.addItem(subPatches[i].getFileNameWithoutExtension(),i+1);
+        subPresets.setTextWhenNothingSelected(names[current]+" sub-presets");
+        subPresets.setText(e.subTitles[current],dontSendNotification);
+        subPresets.setTooltip("Load "+names[current]+" only");
+    }
+    void applySub(const ValueTree& t,const String& name)
+    {
+        if(!e.loadSub(current,t,name))
+        {
+            status="Invalid layer or missing audio";
+            refresh();
+            return;
+        }
+        for(int j=current*4;j<current*4+4;j++) displayed[j]=0;
+        selected=0;
+        status.clear();
+    }
+    void saveSub()
+    {
+        int i=current;
+        auto dir=subLibrary(i);
+        if(dir.createDirectory().failed()){status="Cannot create sub-preset folder";return;}
+        chooser=std::make_unique<FileChooser>("Save "+names[i]+" sub-preset",dir,"*.krzl",true);
+        chooser->launchAsync(FileBrowserComponent::saveMode|FileBrowserComponent::canSelectFiles|
+                            FileBrowserComponent::warnAboutOverwriting,
+            [safe=SafePointer<Panel>(this),dir,i](const FileChooser& fc){
+                if(!safe || fc.getResult()==File()) return;
+                auto file=fc.getResult().withFileExtension("krzl");
+                if(file.getParentDirectory()!=dir){safe->status="Save inside "+names[i]+" folder";return;}
+                auto& engine=safe->e;
+                auto t=Engine::subPreset(engine.snapshot(),i);
+                if(!t.createXml()->writeTo(file)){safe->status="Sub-preset save failed";return;}
+                const ScopedLock l(engine.filesLock);
+                engine.subTitles[i]=file.getFileNameWithoutExtension();
+                safe->refresh();
+                safe->version=-1;
+                safe->status=names[i]+" saved";
+            });
     }
     TextButton* button(String text,int x,int y,int w,int h,std::function<void()> fn,String id={})
     {
@@ -1084,27 +1236,42 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
             int count=patches.size();
             if(count) presets.setSelectedItemIndex((presets.getSelectedItemIndex()+n+count)%count);
         });
+        for(int n:{-1,1}) button(n<0?"<":">",n<0?268:704,81,29,26,[this,n]{
+            int count=subPatches.size();
+            int index=subPresets.getSelectedItemIndex();
+            if(count==1 && index==0) subPresets.onChange();
+            else if(count) subPresets.setSelectedItemIndex(index<0?(n<0?count-1:0):(index+n+count)%count,sendNotificationSync);
+        })->setEnabled(!subPatches.isEmpty());
+        button("INIT",740,81,57,26,[this]{applySub(Engine::subPreset(e.defaults,current),{});})
+            ->setTooltip("Reset "+names[current]+" only");
+        button("SAVE",802,81,60,26,[this]{saveSub();})->setTooltip("Save "+names[current]+" only");
         button("LIBRARY",9,47,117,27,[this]{scan(samplesDir());});
         button("FOLDER...",132,47,117,27,[this]{
             chooser=std::make_unique<FileChooser>("Browse sample folder",folder);
             chooser->launchAsync(FileBrowserComponent::openMode|FileBrowserComponent::canSelectDirectories,
                 [this](const FileChooser& fc){if(fc.getResult().isDirectory()) scan(fc.getResult());});
         });
-        StringArray tags{"Firearms","SciFi","8-bit","Kick","Bullets","Retro","Thump","Pistol","Rifle","Energy","Whoosh","Tail","Mech","Impact","EMF"};
+        StringArray tags{"Onset","Body","Thump","Tail","Acoustic","Designed","Firearms","Pistol","Rifle",
+                         "Shotgun","Bullets","Ricochet","Mech","Impact","Kick","Energy","EMF","SciFi",
+                         "Retro","8-bit","Whoosh","Metal","Explosion","IR","Texture","Bass","Bright"};
         for(int i=0;i<tags.size();i++)
         {
             auto key=tags[i];
-            auto b=button(key.toUpperCase(),9+i%3*81,84+i/3*30,78,25,[this,key]{
+            auto b=button(key.toUpperCase(),9+i%3*81,82+i/3*25,78,22,[this,key]{
                 if(activeTags.contains(key)) activeTags.removeString(key);
                 else activeTags.add(key);
                 filter();version=-1;
             });
             if(key=="Bullets") b->setTooltip("Bullet pass-bys only");
+            if(key=="Tail") b->setTooltip("Isolated reflections and designed tails");
+            if(key=="Acoustic") b->setTooltip("Recorded decay after the direct shot");
+            if(key=="Designed") b->setTooltip("Creative tails");
+            if(key=="IR") b->setTooltip("Impulse responses for convolution");
             if(key=="Retro") b->setTooltip("Hollywood gunshots and ricochets / 1930s and 1940s");
             if(activeTags.contains(key)) b->setColour(TextButton::buttonColourId,Colour(0xff717b92));
         }
-        button(matchAll?"MATCH ALL":"MATCH ANY",9,274,116,24,[this]{matchAll=!matchAll;filter();version=-1;});
-        button("CLEAR FILTERS",131,274,118,24,[this]{activeTags.clear();search.clear();matchAll=true;filter();version=-1;});
+        button(matchAll?"MATCH ALL":"MATCH ANY",9,345,116,24,[this]{matchAll=!matchAll;filter();version=-1;});
+        button("CLEAR FILTERS",131,345,118,24,[this]{activeTags.clear();search.clear();matchAll=true;filter();version=-1;});
         button("STOP",9,733,66,26,[this]{e.audition({});});
         button("ADD TO BANK "+String(selected+1),82,733,167,26,[this]{insertRow(samples.getSelectedRow());});
         button("BURST",1326,115,93,26,{},"Burst");
@@ -1146,7 +1313,7 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
         for(int i=0;i<4;i++)
         {
             tab(i,265+122*i,48,129,30);
-            int y=80+i*124,j=current*4+i;
+            int y=bankTop+i*bankHeight,j=current*4+i;
             auto k=bank(j);
             auto& clips=e.banks[j].clips;
             int count=int(clips.size());
@@ -1339,10 +1506,10 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
             g.setColour(levels[i]>1?Colours::red:c);g.fillRect(mx+26,405-h,10,h);
             g.setColour(dark);g.drawVerticalLine(mx+105,244,568);
             auto& b=e.banks[current*4+i];
-            y=80+i*124;
+            y=bankTop+i*bankHeight;
             auto accent=accents[current];
-            g.setColour(bg);g.fillRect(262,y,612,122);
-            if(selected==i){g.setColour(accent);g.fillRect(262,y,3,122);}
+            g.setColour(bg);g.fillRect(262,y,612,bankHeight-1);
+            if(selected==i){g.setColour(accent);g.fillRect(262,y,3,bankHeight-1);}
             text("BANK "+String(i+1),277,y+3,54,23,selected==i?accent:dim,12);
             int j=current*4+i;
             int count=int(b.clips.size());
@@ -1434,12 +1601,12 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
         {
             drag=(m.y-125)/11; e.state.getParameter(layer(drag)+"Delay")->beginChangeGesture();mouseDrag(m);
         }
-        else if(m.x>=260 && m.x<876 && m.y>=80 && m.y<576)
+        else if(m.x>=260 && m.x<876 && m.y>=bankTop && m.y<bankTop+4*bankHeight)
         {
-            selected=(m.y-80)/124;version=-1;
+            selected=(m.y-bankTop)/bankHeight;version=-1;
             int j=current*4+selected;
             const ScopedLock lock(e.filesLock);
-            int y=(m.y-80)%124;
+            int y=(m.y-bankTop)%bankHeight;
             auto& clips=e.banks[j].clips;
             if(m.x>=273 && m.x<=581 && y>=30 && y<=91 && displayed[j]<int(clips.size()))
             {
@@ -1509,7 +1676,7 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
             else list.add(f);
         }
         if(current==3 && y>=579 && !list.isEmpty()) e.setIR(list[0].getFullPathName());
-        else add(current*4+(y>=80 && y<576?(y-80)/124:selected),list);
+        else add(current*4+(y>=bankTop && y<bankTop+4*bankHeight?(y-bankTop)/bankHeight:selected),list);
     }
 };
 

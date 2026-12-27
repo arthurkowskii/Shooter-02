@@ -1,5 +1,5 @@
 #define MyAppName "Shooter 02"
-#define MyAppVersion "0.1.6"
+#define MyAppVersion "0.2.0"
 #define MyAppPublisher "SKII"
 
 [Setup]
@@ -8,7 +8,7 @@ AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher={#MyAppPublisher}
-VersionInfoVersion=0.1.6.0
+VersionInfoVersion=0.2.0.0
 VersionInfoProductName={#MyAppName}
 VersionInfoCompany={#MyAppPublisher}
 VersionInfoDescription=Shooter 02 installer
@@ -20,30 +20,38 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
 OutputDir=dist
+#ifdef PrivateLibrary
+OutputBaseFilename=Shooter-02-Setup-{#MyAppVersion}-Private
+#else
 OutputBaseFilename=Shooter-02-Setup-{#MyAppVersion}
+#endif
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 UninstallDisplayName={#MyAppName}
 UninstallDisplayIcon={app}\Shooter 02.exe
-CloseApplications=yes
+CloseApplications=no
 RestartApplications=no
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-#if DirExists(SourcePath + "\build\USC")
-Source: "build\USC\03_PROJECTILES\*.wav"; DestDir: "{userappdata}\SKII\Shooter 02\Samples\03_PROJECTILES"; Flags: onlyifdoesntexist recursesubdirs uninsneveruninstall
+Source: "README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "Shooter-02.png"; DestDir: "{app}"; Flags: ignoreversion
+Source: "build\Installer\Subpresets\*.krzl"; DestDir: "{userappdata}\SKII\Shooter 02\Subpresets"; Flags: onlyifdoesntexist recursesubdirs uninsneveruninstall
+Source: "build\Catalog.tsv"; DestDir: "{userappdata}\SKII\Shooter 02"; Flags: ignoreversion
+#ifdef PrivateLibrary
+Source: "build\Shooter Reflections\*.wav"; DestDir: "{userappdata}\SKII\Shooter 02\Samples\11_TAILS\Shooter Reflections"; Flags: onlyifdoesntexist uninsneveruninstall
 #endif
-#if DirExists(SourcePath + "\build\RetroFinal")
+Source: "build\USC\03_PROJECTILES\Bullet Passbys\*_CS_USC.wav"; DestDir: "{userappdata}\SKII\Shooter 02\Samples\03_PROJECTILES\Bullet Passbys"; Flags: onlyifdoesntexist uninsneveruninstall
 Source: "build\RetroFinal\*.wav"; DestDir: "{userappdata}\SKII\Shooter 02\Samples\14_RETRO\Retro Hollywood\Edited"; Flags: onlyifdoesntexist uninsneveruninstall
-#endif
 Source: "build\Shooter02_artefacts\Release\Standalone\Shooter 02.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "build\Shooter02_artefacts\Release\VST3\Shooter 02.vst3\*"; DestDir: "{localappdata}\Programs\Common\VST3\Shooter 02.vst3"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\Shooter 02.exe"
+Name: "{group}\Shooter 02 Guide"; Filename: "{app}\README.md"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\Shooter 02.exe"; Tasks: desktopicon
 
 [Run]

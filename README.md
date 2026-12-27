@@ -1,20 +1,50 @@
 # Shooter 02
 
-Shooter 02 is a personal four-layer weapon sound design instrument for Windows, built with JUCE as a VST3 plug-in and standalone application. It follows the layering and performance workflow of Krotos Weaponiser (Onset, Body, Thump, Tail, banks, variants, burst fire, charge) without attempting visual or sonic parity. It is not affiliated with Krotos.
+**v0.2.0 · Windows x64 · VST3 and standalone**
 
-The project is a working v0.1.0 prototype used for Arthur's own sound design work. It is not a production-ready or publicly distributable product.
+Shooter 02 is a personal JUCE instrument for building weapon sounds from four independent layers. Start with a full patch, swap individual layers, then trigger the result with MIDI or export it as a mix and stems.
 
 ![Shooter 02 standalone interface](Shooter-02.png)
 
-## What it does
+## Install or update
 
-Four layers — **Onset**, **Body**, **Thump**, and **Tail** — play together from one trigger. Each layer has four banks, so the instrument holds 16 banks with up to five samples each. Banks advance through their clips in order, or pick randomly when **RND** is enabled. **TRIM** starts playback at the detected onset instead of the file start (detected at 8% of peak, less 1 ms).
+1. Save your session and close REAPER and Shooter 02. Run `Shooter-02-Setup-0.2.0.exe`. The installer is unsigned and installs for the current Windows user.
+2. On a new machine, extract the private `Shooter-02-Factory.zip` into `%APPDATA%\SKII\Shooter 02\`. You should see `Samples` and `Presets` directly inside that folder. Skip existing files when merging into a working library.
+3. Open the standalone app or rescan `%LOCALAPPDATA%\Programs\Common\VST3` in your host. Select **Protocol - Tesla Revolver** in the top bar and press **FIRE**.
 
-Each layer has mute, solo, level, pan, timing offset, tanh drive, a one-pole low-pass filter, and a reverb send. Onset, Body, and Thump also have a pitched sine/FM synth layer with base frequency, pitch sweep, decay length, FM depth, and FM ratio. The Tail layer adds no synth; it provides a convolution reverb loaded from a user-supplied impulse response in WAV, AIFF, or FLAC. The reverb is fed by the layer sends and is mixed back only into the Tail layer bus and the master.
+The GitHub setup includes the browser catalog, 64 factory sub-presets, 407 edited Hollywood clips and three bullet passes (Craig Smith / USC, CC0). Factory V2 supplies 6,162 WAVs and 19 full patches separately. The local `-Private.exe` installer also includes 80 acoustic reflections derived from those recordings. Use that installer on an authorized machine to get the full Tail selection. Either setup preserves existing audio and sub-presets and leaves full patches alone.
+
+To move an existing setup, copy the entire `%APPDATA%\SKII\Shooter 02\` folder, including legacy sample folders. Paths inside `Samples` are relative. Audio chosen elsewhere stays linked to its external location. Keep a backup before moving or merging libraries. Neither Soundly nor a `Z:` drive is needed for the portable library.
+
+## Build a patch
+
+**Onset**, **Body**, **Thump** and **Tail** each have four banks with up to five clips per bank. Banks advance in order. **RND** or burst playback shuffles clips. **TRIM** skips leading silence using an 8% peak threshold and 1 ms of pre-roll.
+
+Each layer has mute, solo, level, pan, offset, drive, high-pass and low-pass filters, and a reverb send. Onset, Body and Thump each have a sine/FM synth with pitch sweep and decay. In **Tail**, use **LOAD IR** or drop a WAV, AIFF or FLAC impulse response onto the convolution area. Raise a layer's **REVERB** send to feed it. **DUCK** sets how much Body and Thump can reduce Tail and its reverb, from 0 (off) to 24 dB.
 
 Each bank offers level, speed, pitch and gain variation, attack, fade/release, pitch bend amount and time, start/end percentage, mute, and solo. All of this is exposed through JUCE parameters and saved in host state.
 
-The master section contains master level, fire rate (RPM), timing jitter, charge time, and Burst.
+### Two preset bars
+
+| Controls | Scope | Location under `%APPDATA%\SKII\Shooter 02` |
+| --- | --- | --- |
+| Top bar | Entire instrument, including global settings | `Presets\*.krz` |
+| Below the layer tabs | Selected layer only | `Subpresets\<layer>\*.krzl` |
+
+For example, load **Protocol - Tesla Revolver** at the top. Select **Body**, then choose **Field - AK47** in the second bar. Use the arrows to audition alternatives with **FIRE**. **SAVE** in the second bar stores the four playlists, clip edits, bank settings and channel processing, plus synth settings or Tail's IR and ducking. Save inside the proposed layer folder. **INIT** in that bar resets only this layer. Mixer mute/solo stays in place; bank mute/solo follows the sub-preset.
+
+Use the **top SAVE** to keep the combination under a new name. Full patches and host sessions contain their own layer settings and retain the audio references. They still work if you remove a `.krzl` file. **REFRESH** rereads the preset lists. A sub-preset with a missing sample or IR leaves the current layer in place.
+
+### Find and edit sounds
+
+**LIBRARY** scans `Samples`. Select tags and choose **MATCH ALL** for an intersection or **MATCH ANY** for a union. Search words narrow either result. Hover a row for its tags and path. Try `tail rifle`, `thump AK-74`, `retro ricochet` or `far suppressed`.
+
+- **TAIL** combines isolated **ACOUSTIC** decays and **DESIGNED** tails. **IR** is separate. A complete shot with audible reverb belongs with the shots.
+- **RETRO** refers to Hollywood gun effects from the 1930s and 1940s. **8-BIT** covers arcade sounds.
+- Tags describe possible uses. Any sample can play in any layer. The catalog combines signal measurements with filenames and metadata. Classification is automated and can be imperfect.
+- The main library hides duplicate waveforms when the preferred copy is present. Both files remain available to old patches. **FOLDER...** scans a custom folder recursively; uncataloged files use filename matching.
+
+Click to preview, double-click to add to the selected bank, or drag onto a bank. Use **...** to preview, reorder, replace, relink or remove clips. The bank arrows select the clip to edit. Drag the lower waveform handles for boundaries and the upper ones for fades. Hold **Shift** for fine adjustment, double-click a handle to reset it, or double-click **IN / FI / FO / OUT** for sample values. **OUT** is exclusive. Edits leave the WAV untouched.
 
 ### Playing it
 
@@ -32,21 +62,15 @@ Velocity scales the triggered voices. **Charge** delays Body, Thump, and Tail wh
 
 ### Audio outputs
 
-The plug-in exposes a stereo Master output plus four optional stereo auxiliary buses: Onset, Body, Thump, and Tail. The dry master mix always plays; each layer is also sent to its matching bus when that bus is enabled. Convolution reverb returns into the Tail bus and the master. In hosts that only expose the stereo master, the auxiliary buses remain silent and the master mix is unchanged.
+The plug-in exposes a stereo Master and four optional stereo layer buses. The convolution return goes to Tail and Master. The master fader affects the mix only. Monitor either the mix or the routed layers to avoid doubling the signal.
 
 ### WAV export
 
-**EXPORT** renders the current patch offline at the host sample rate as 32-bit WAV files: either the stereo mix alone or the mix plus four stereo layer files, with one take or five takes. Export triggers note 60, sends note-off after 0.5 seconds, and stops after tails fall silent (with a 120-second safety limit). Output file names are based on the patch title. Export uses the patch's absolute sample and impulse-response paths, so everything must still resolve when the export starts. This is offline bounce, not live recording.
-
-### Presets and sample browser
-
-Patches are XML files with the `.krz` extension, stored in `%APPDATA%\SKII\Shooter 02\Presets` and loaded into the header preset selector. **SAVE** writes the current patch (parameters, sample paths, IR path, title) there, **REFRESH** reloads the list, **INIT** restores default parameters, and `<` / `>` step through patches. **ADD TO BANK** adds the selected browser sample to the selected bank. Missing sample files are kept in the patch as empty clips so they can be relinked with **... → Relink**.
-
-The left browser scans `Z:\SKII BANKS\FOLEY-OUT\PACKS\KROTOS` recursively when **LIBRARY** is pressed; in that case it also adds flat WAV files from `Z:\SKII BANKS\FOLEY-OUT\PACKS\SOUNDLY` and `Z:\SKII BANKS\FOLEY_SKII`. **FOLDER...** scans another directory recursively. Browse supports name search, path-substring tags, click-to-preview, double-click to add, drag-and-drop onto a bank, and dropping files or folders from Explorer onto the window (or onto the Tail convolution area for an IR). These paths are currently hard-coded for Arthur's `Z:` drive.
+**EXPORT** renders one or five takes as 32-bit stereo WAVs at the host sample rate. Choose the mix alone or the mix plus four stems. Each take triggers note 60 for half a second and lets the tails decay, with a 120-second limit. Check external files and the IR before exporting. Missing bank audio blocks export. A missing IR can leave the mix dry.
 
 ## Factory and Protocol presets
 
-`Presets.py` generates 19 `.krz` presets into `%APPDATA%\SKII\Shooter 02\Presets` from locally installed recordings:
+Factory V2 contains the following full presets:
 
 - **Field** (7): AK47, M4, Winchester, Dragunov, MP5, Beretta Stairwell, Pump Action.
 - **SciFi** (2): Arc Handgun, Charged Sniper.
@@ -54,7 +78,7 @@ The left browser scans `Z:\SKII BANKS\FOLEY-OUT\PACKS\KROTOS` recursively when *
 
 ## Personal use and licensing
 
-Shooter 02 is a personal tool. It does not bundle audio: presets reference local paths under `Z:\SKII BANKS` and the `Presets.py` script expects those libraries to exist. Do not redistribute the Soundly exports, Krotos source libraries, or preset packages referencing them. Soundly is licensed for production use but not for standalone sample redistribution or repackaging. No open-source license has been chosen for this repository; treat it as private and ask before reusing it.
+Keep this repository and its packages private. Do not redistribute the Factory archive, the private installer, Soundly or Krotos recordings, extracted reflections or personal presets. No open-source license has been chosen for this repository.
 
 ## Building
 
@@ -74,35 +98,16 @@ For REAPER or another host, copy the `Shooter 02.vst3` bundle into a folder that
 
 ### Windows installer
 
-With Inno Setup 6 installed and the Release artifacts built, compile `Shooter02.iss`:
+Packaging requires Inno Setup 6, Python with NumPy and SoundFile, the installed library, `dist\Shooter-02-Factory.zip` and the curated USC files in `build\RetroFinal` and `build\USC\03_PROJECTILES\Bullet Passbys`. These inputs stay outside Git.
 
 ```powershell
-& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" Shooter02.iss
+python Catalog.py
+python Catalog.py --factory
+& "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" Shooter02.iss
 ```
 
-The per-user x64 installer is written to `dist\Shooter-02-Setup-0.1.0.exe`. It installs the standalone app and README under `%LOCALAPPDATA%\Programs\Shooter 02`, the VST3 bundle under `%LOCALAPPDATA%\Programs\Common\VST3\Shooter 02.vst3`, and creates Start Menu and optional desktop shortcuts. It bundles no samples or presets. The installer is unsigned.
+`Catalog.py` measures WAVs offline, caches results in `build\measurements.json`, writes `build\Catalog.tsv` and extracts new files under `build\Shooter Reflections`. `--factory` stages unique layers from the 19 archived factory patches into `build\Installer\Subpresets`. It does not read the user's patch collection.
 
-Regenerate presets after the sample libraries are mounted:
+The default setup goes to `dist\Shooter-02-Setup-0.2.0.exe`. Add `/DPrivateLibrary` before `Shooter02.iss` for the local `-Private.exe` build. Both install the standalone, guide and screenshot under `%LOCALAPPDATA%\Programs\Shooter 02` and the VST3 under `%LOCALAPPDATA%\Programs\Common\VST3`.
 
-```powershell
-py -3.13 Presets.py
-```
-
-The script edits `%APPDATA%\SKII\Shooter 02\Presets` and fails loudly if a sample pattern does not match 1–5 files.
-
-## Verification status and limits
-
-Verified during development:
-
-- Release standalone and VST3 builds compile with JUCE 8.0.10.
-- All 19 generated presets load, produce audio, and survive state recall in the standalone harness; render sweeps passed at 44.1, 48, and 96 kHz.
-- Standalone GUI launches and was inspected through automation/screenshots.
-- Offline export was checked with a mix plus four stereo stems; summed stems matched the mix to within floating-point error.
-
-Known limits:
-
-- The VST3 has not yet been validated inside a real REAPER session.
-- There is no automated test suite, CI, installer, or bundled demo content.
-- The original Weaponiser effect suite is not implemented. Current processing is limited to per-layer drive, low-pass filtering, synth, timing offsets, and one convolution reverb.
-- Sample paths and browser roots are absolute and Windows-specific.
-- UI interaction handlers for waveform dragging, timeline dragging, and synth curve handles exist but have not been exhaustively exercised.
+`Bundle.py` and `Presets.py` are separate authoring tools that need the original sources (`SKII_BANKS`, default `Z:\SKII BANKS`). Running `Bundle.py` rebuilds the private ZIP. Running `Presets.py` without `--bundle` writes directly into the installed preset directory. Neither command is needed to update Shooter.
