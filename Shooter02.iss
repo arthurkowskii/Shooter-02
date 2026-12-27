@@ -37,7 +37,7 @@ RestartApplications=no
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-Source: "README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "GUIDE.md"; DestDir: "{app}"; DestName: "README.md"; Flags: ignoreversion
 Source: "Shooter-02.png"; DestDir: "{app}"; Flags: ignoreversion
 Source: "build\Installer\Subpresets\*.krzl"; DestDir: "{userappdata}\SKII\Shooter 02\Subpresets"; Flags: onlyifdoesntexist recursesubdirs uninsneveruninstall
 Source: "build\Catalog.tsv"; DestDir: "{userappdata}\SKII\Shooter 02"; Flags: ignoreversion
