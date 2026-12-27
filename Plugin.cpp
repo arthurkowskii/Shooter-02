@@ -1,5 +1,7 @@
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <juce_dsp/juce_dsp.h>
+#include <juce_cryptography/juce_cryptography.h>
+#include <set>
 #include <array>
 #include <cmath>
 #include <map>
@@ -88,6 +90,7 @@ State::ParameterLayout layout()
 
 struct Clip
 {
+    String exportId=Uuid().toString();
     File file;
     AudioBuffer<float> data;
     double rate=0;
@@ -343,14 +346,16 @@ struct Engine : AudioProcessor
         tree.setProperty("ir",ir.isAChildOf(samplesDir())?ir.getRelativePathFrom(samplesDir()):irPath,nullptr);
         for(int i=0;i<16;i++)
         {
-            StringArray paths,edits;
+            StringArray paths,edits,ids;
             for(auto& c:banks[i].clips)
             {
                 paths.add(c->file.isAChildOf(samplesDir()) ? c->file.getRelativePathFrom(samplesDir()) : c->file.getFullPathName());
                 edits.add(String(c->first)+","+String(c->last)+","+String(c->fadeIn)+","+String(c->fadeOut));
+                ids.add(c->exportId);
             }
             tree.setProperty(bank(i),paths.joinIntoString("|"),nullptr);
             tree.setProperty(bank(i)+"Clips",edits.joinIntoString("|"),nullptr);
+            tree.setProperty(bank(i)+"Ids",ids.joinIntoString("|"),nullptr);
         }
         return tree;
     }
@@ -370,6 +375,7 @@ struct Engine : AudioProcessor
         {
             t.setProperty(bank(j),source[bank(j)],nullptr);
             t.setProperty(bank(j)+"Clips",source[bank(j)+"Clips"],nullptr);
+            t.setProperty(bank(j)+"Ids",source[bank(j)+"Ids"],nullptr);
         }
         for(auto row:source)
             if(belongsTo(i,row["id"].toString())) t.appendChild(row.createCopy(),nullptr);
@@ -379,10 +385,16 @@ struct Engine : AudioProcessor
     {
         Bank result;
         auto edits=StringArray::fromTokens(t[bank(i)+"Clips"].toString(),"|","");
+        auto ids=StringArray::fromTokens(t[bank(i)+"Ids"].toString(),"|","");
+        std::map<String,int> occurrences;
         for(auto path:StringArray::fromTokens(t[bank(i)].toString(),"|",""))
             if(path.isNotEmpty() && result.clips.size()<5)
             {
                 auto clip=decode(resolveSample(path));
+                auto id=ids[(int)result.clips.size()];
+                auto fallback=path+"|"+String(++occurrences[path]);
+                clip->exportId=id.length()==32 && id.containsOnly("0123456789abcdef") ? id
+                    : SHA256(fallback.toUTF8()).toHexString().substring(0,32);
                 auto fields=StringArray::fromTokens(edits[(int)result.clips.size()],",","");
                 if(fields.size()==4 && fields[1].getIntValue()>0)
                     clip->setBounds(fields[0].getIntValue(),fields[1].getIntValue(),fields[2].getIntValue(),fields[3].getIntValue());
@@ -701,6 +713,8 @@ String renderPatch(ValueTree patch,File folder,bool stems,int takes,double rate)
     }
     return "Exported "+String(takes)+" take(s) to "+folder.getFileName();
 }
+
+#include "WwiseExport.h"
 
 struct ConsoleSkin : LookAndFeel_V4
 {
@@ -1118,6 +1132,7 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
                     if(slot<(int)b.clips.size() && clip->data.getNumSamples())
                     {
                         auto& old=*b.clips[slot];
+                        clip->exportId=old.exportId;
                         if(!old.data.getNumSamples() && old.last>0)
                             clip->setBounds(old.first,old.last,old.fadeIn,old.fadeOut);
                         b.clips[slot]=std::move(clip);
@@ -1129,6 +1144,71 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
                 else add(index,result);
             },save?nullptr:&preview);
     }
+    void transfer(std::shared_ptr<wwise::Export> job,bool send,bool overwrite=false)
+    {
+        if(jobs.getNumJobs()){status="Busy, try export again shortly";return;}
+        status=send?"Updating Wwise...":"Preparing Wwise preview...";
+        auto patch=send?ValueTree():e.snapshot();
+        jobs.addJob([safe=SafePointer<Panel>(this),job,send,overwrite,patch]{
+            String error;
+            try
+            {
+                if(!send) job->prepare(patch);
+                job->run(send,overwrite);
+            }
+            catch(const String& message){error=message;}
+            catch(const std::exception& ex){error=String::fromUTF8(ex.what());}
+            catch(...){error="Unexpected export error";}
+            MessageManager::callAsync([safe,job,send,error]{
+                if(!safe) return;
+                if(error.isNotEmpty())
+                {
+                    safe->status="Wwise export stopped";
+                    AlertWindow::showMessageBoxAsync(MessageBoxIconType::WarningIcon,"Wwise",error+
+                        (send?"\nCheck Wwise for partial changes before retrying.":""),"OK",safe.getComponent());
+                    return;
+                }
+                if(send)
+                {
+                    safe->status="Wwise: Play_"+job->name+" / "+String(job->media)+" WAVs imported";
+                    return;
+                }
+                safe->status="Wwise preview";
+                auto* dialog=new AlertWindow("Send to Wwise","Review changes before transfer. Save the Wwise project after export.",
+                                             MessageBoxIconType::NoIcon,safe.getComponent());
+                dialog->addTextBlock(job->report);
+                if(job->conflicts.isNotEmpty())
+                {
+                    dialog->addTextBlock("Changed in both projects (Wwise -> Shooter):\n"+job->conflicts);
+                    dialog->addButton("Keep Wwise",1);
+                    dialog->addButton("Use Shooter",2);
+                }
+                else dialog->addButton("Send",1,KeyPress(KeyPress::returnKey));
+                dialog->addButton("Cancel",0,KeyPress(KeyPress::escapeKey));
+                dialog->enterModalState(true,ModalCallbackFunction::create([safe,job](int result){
+                    if(safe && result) safe->transfer(job,true,result==2);
+                    else if(safe) safe->status="Cancelled";
+                }),true);
+            });
+        });
+    }
+    void wwiseDialog()
+    {
+        auto* dialog=new AlertWindow("Send to Wwise","Wwise 2025.1  /  WAAPI HTTP 127.0.0.1:8090\nReuse the export name to update linked objects in this project.",
+                                     MessageBoxIconType::NoIcon,this);
+        auto title=e.title.replaceCharacter(' ','_').retainCharacters("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-");
+        dialog->addTextEditor("weapon",title.substring(0,60),"Export name");
+        dialog->addTextEditor("destination","\\Containers\\Default Work Unit","Container destination (first export)");
+        dialog->addButton("Preview",1,KeyPress(KeyPress::returnKey));
+        dialog->addButton("Cancel",0,KeyPress(KeyPress::escapeKey));
+        dialog->enterModalState(true,ModalCallbackFunction::create([safe=SafePointer<Panel>(this),dialog](int result){
+            if(!safe || !result) return;
+            auto job=std::make_shared<wwise::Export>();
+            job->name=dialog->getTextEditorContents("weapon").trim();
+            job->destination=dialog->getTextEditorContents("destination").trim();
+            safe->transfer(job,false);
+        }),true);
+    }
     void exportMenu()
     {
         if(jobs.getNumJobs()){status="Busy, try export again shortly";return;}
@@ -1137,8 +1217,11 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
         m.addItem(2,"WAV    /    Mix + four stereo layers");
         m.addItem(3,"Five variations    /    Mix");
         m.addItem(4,"Five variations    /    Mix + layers");
+        m.addSeparator();
+        m.addItem(5,"Send to Wwise...");
         m.showMenuAsync({},[safe=SafePointer<Panel>(this)](int id){
             if(!safe || !id) return;
+            if(id==5){safe->wwiseDialog();return;}
             safe->chooser=std::make_unique<FileChooser>("Export WAVs to folder");
             safe->chooser->launchAsync(FileBrowserComponent::openMode|FileBrowserComponent::canSelectDirectories,
                 [safe,id](const FileChooser& fc){
