@@ -5,6 +5,8 @@
 #include <array>
 #include <cmath>
 #include <map>
+#include "Envelopes.h"
+#include "SynthEngines.h"
 using namespace juce;
 using State = AudioProcessorValueTreeState;
 constexpr int layers = 4;
@@ -25,6 +27,8 @@ File resolveSample(const String& path)
     }
     return File::isAbsolutePath(path)?File(path):samplesDir().getChildFile(path);
 }
+
+#include "FxRack.h"
 
 State::ParameterLayout layout()
 {
@@ -61,6 +65,7 @@ State::ParameterLayout layout()
             add(l+"Length",n+"Decay ms",10,3000,180,1);
             add(l+"FM",n+"FM depth",0,15,0);
             add(l+"Ratio",n+"FM ratio",0.1f,12,2);
+            shooter::addSynthParameters(p,n,i);
         }
         for(int j=0;j<4;j++)
         {
@@ -76,6 +81,11 @@ State::ParameterLayout layout()
             add(b+"BendMs",t+"Pitch time ms",1,2000,100,1);
             add(b+"Start",t+"Start %",0,100,0,0.001f);
             add(b+"End",t+"End %",0,100,100,0.001f);
+            shooter::addEnvelopeParameters(p,i*4+j,t);
+            flag(b+"FixedLevel",t+"Bypass level envelope");
+            flag(b+"FixedSpeed",t+"Bypass speed envelope");
+            add(b+"EnvMs",t+"Envelope duration ms (0 = region)",0,5000,0,1);
+            add(b+"RandStart",t+"Random start %",0,100,0);
         }
     }
     for(int i=0;i<4;i++)
@@ -85,6 +95,7 @@ State::ParameterLayout layout()
         p.add(std::make_unique<AudioParameterFloat>(ParameterID(layer(i)+"HighPass",1),names[i]+" High pass Hz",range,0.f));
     }
     add("TailDuck","Tail ducking dB",0,24,0,0.1f);
+    FxRack::parameters(p);
     return p;
 }
 
@@ -137,8 +148,12 @@ struct Voice
     bool active=false;
     int layer=0,wait=0,age=0,end=0,first=0,clipIn=0,clipOut=0;
     const Clip* clip=nullptr;
-    double pos=0,step=0,phase=0;
+    double pos=0,step=0;
     float gain=0,attack=0,fade=0,bend=0,time=1,fm=0,ratio=1;
+    shooter::EnvSnapshot levEnv,spdEnv;
+    double envStart=0,envLen=1;
+    int envFrames=0;
+    shooter::SynthVoice synth;
     void render(float& left,float& right)
     {
         if(wait>0){ --wait; return; }
@@ -147,13 +162,17 @@ struct Voice
             delta*=std::exp2(bend*(1-age/time)/12.0);
         if(clip)
         {
-            if(pos>=end-1){active=false;return;}
+            if(pos>=end-1 || (envFrames && age>=envFrames)){active=false;return;}
             int k=int(pos);
             float frac=float(pos-k);
             float a=fade>0?gain*jmin(1.f,float((end-1-pos)/(fade*step))):gain;
             if(age<attack) a*=age/attack;
             if(clipIn) a*=jmin(1.f,float((pos-first)/clipIn));
             if(clipOut) a*=jmin(1.f,float((end-1-pos)/clipOut));
+            float u=envFrames?float(age)/envFrames:jlimit(0.f,1.f,float((pos-envStart)/envLen));
+            if(envFrames)a*=jmin(1.f,float(envFrames-age)/jmax(1.f,jmin(fade,envFrames*.25f)));
+            a*=levEnv.eval(u);
+            delta*=double(spdEnv.eval(u));
             auto read=[&](int ch){
                 auto v=clip->data.getReadPointer(ch);
                 if(k<=first || k+2>=end) return a*(v[k]+frac*(v[k+1]-v[k]));
@@ -168,9 +187,7 @@ struct Voice
         }
         else
         {
-            float x=float(std::sin(phase+fm*std::sin(phase*ratio)))*gain*std::exp(-7.f*age/end);
-            left+=x; right+=x;
-            phase+=jmin(3.1,delta);
+            synth.render(left,right,age,end,gain,fm,ratio,delta);
             if(age+1>=end) active=false;
         }
         ++age;
@@ -186,11 +203,42 @@ struct Param
 struct Engine : AudioProcessor
 {
     State state{*this,nullptr,"Shooter02",layout()};
+    FxRack rack;
+    AudioBuffer<float> sidechains,channels[4];
+    ValueTree sculptSession;
+    std::atomic<int> sessionVersion{0};
     AudioFormatManager formats;
     std::array<Bank,16> banks;
     std::array<Voice,192> voices;
-    struct Strip { Param mute,solo,gain,pan,delay,drive,filter,send,highPass,synth,hz,sweep,length,fm,ratio; } strips[4];
-    struct Player { Param random,mute,solo,level,speed,pitchVar,gainVar,attack,release,bend,bendMs,start,end,trim; } players[16];
+    struct EnvelopeParams
+    {
+        Param value[shooter::envPoints]{},time[shooter::envPoints]{};
+        void bind(State& state,String key)
+        {
+            for(int k=0;k<shooter::envPoints;k++)
+            {
+                value[k]={state.getRawParameterValue(key+"V"+String(k))};
+                if(k>0 && k<shooter::envPoints-1)time[k]={state.getRawParameterValue(key+"T"+String(k))};
+            }
+        }
+        shooter::EnvSnapshot capture() const
+        {
+            float v[shooter::envPoints],t[shooter::envPoints]{};
+            for(int k=0;k<shooter::envPoints;k++)
+            {
+                v[k]=value[k];
+                if(k>0 && k<shooter::envPoints-1)t[k]=time[k];
+            }
+            return shooter::makeEnvelope(v,t);
+        }
+    };
+    struct Strip { Param mute,solo,gain,pan,delay,drive,filter,send,highPass,synth,hz,sweep,length,fm,ratio;
+        Param synVoices,synDetune,synSpread,synFMDecay,synWave,synModWave,synAM,synAMRatio,synDrive,synSub;
+        Param oscPitch[4],oscLevel[4];
+        EnvelopeParams pitchCurve,ampCurve,fmCurve; } strips[4];
+    struct Player { Param random,mute,solo,level,speed,pitchVar,gainVar,attack,release,bend,bendMs,start,end,trim,randStart;
+        EnvelopeParams levEnv,spdEnv;
+        Param fixedLevel,fixedSpeed,envMs; } players[16];
     Param master,rpm,jitter,charge,burst,duck;
     std::vector<float> tailGain;
     float reduction=0,duckAttack=0,duckRelease=0;
@@ -216,6 +264,7 @@ struct Engine : AudioProcessor
         .withOutput("Thump",AudioChannelSet::stereo(),false).withOutput("Tail",AudioChannelSet::stereo(),false))
     {
         formats.registerBasicFormats();
+        rack.bind(state);
         auto p=[&](String id){return Param{state.getRawParameterValue(id)};};
         master=p("Master"); rpm=p("RPM"); jitter=p("Jitter"); charge=p("Charge"); burst=p("Burst");
         duck=p("TailDuck");
@@ -227,7 +276,24 @@ struct Engine : AudioProcessor
             if(i<3)
             {
                 s.synth=p(l+"Synth"); s.hz=p(l+"Hz"); s.sweep=p(l+"Sweep");
+                s.pitchCurve.bind(state,l+"SynPitch_");s.ampCurve.bind(state,l+"SynAmp_");
+                if(i<2)s.fmCurve.bind(state,l+"SynFM_");
                 s.length=p(l+"Length"); s.fm=p(l+"FM"); s.ratio=p(l+"Ratio");
+                if(i==0)
+                {
+                    s.synVoices=p(l+"SynVoices"); s.synDetune=p(l+"SynDetune");
+                    for(int k=0;k<4;k++){s.oscPitch[k]=p(l+"OscPitch"+String(k));s.oscLevel[k]=p(l+"OscLevel"+String(k));}
+                    s.synSpread=p(l+"SynSpread"); s.synFMDecay=p(l+"SynFMDecay");
+                }
+                if(i<2)
+                {
+                    s.synWave=p(l+"SynWave"); s.synModWave=p(l+"SynModWave");
+                    s.synAM=p(l+"SynAM"); s.synAMRatio=p(l+"SynAMRatio");
+                }
+                else if(i==2)
+                {
+                    s.synWave=p(l+"SynWave"); s.synDrive=p(l+"SynDrive"); s.synSub=p(l+"SynSub");
+                }
             }
         }
         for(int i=0;i<16;i++)
@@ -235,6 +301,10 @@ struct Engine : AudioProcessor
             auto b=bank(i);
             players[i]={p(b+"Random"),p(b+"Mute"),p(b+"Solo"),p(b+"Level"),p(b+"Speed"),p(b+"PitchVar"),
                 p(b+"GainVar"),p(b+"Attack"),p(b+"Release"),p(b+"Bend"),p(b+"BendMs"),p(b+"Start"),p(b+"End"),p(b+"Trim")};
+            auto& pl=players[i];
+            pl.randStart=p(b+"RandStart");
+            pl.fixedLevel=p(b+"FixedLevel");pl.fixedSpeed=p(b+"FixedSpeed");pl.envMs=p(b+"EnvMs");
+            pl.levEnv.bind(state,b+"EnvL_"); pl.spdEnv.bind(state,b+"EnvS_");
         }
         defaults=state.copyState();
     }
@@ -252,12 +322,16 @@ struct Engine : AudioProcessor
         for(auto& row:bass) row[0]=row[1]=0;
         reduction=0;
         held=-1; countdown=0;
+        rack.reset();
         reverb.reset();
     }
     void prepareToPlay(double rate,int block) override
     {
         sr=rate;
         wet.setSize(2,jmax(512,block));
+        sidechains.setSize(4,wet.getNumSamples());
+        for(auto& c:channels)c.setSize(2,wet.getNumSamples());
+        rack.prepare(sr,wet.getNumSamples());
         tailGain.resize(wet.getNumSamples());
         duckAttack=float(1-std::exp(-1/(0.0015*sr)));
         duckRelease=float(1-std::exp(-1/(0.140*sr)));
@@ -287,18 +361,32 @@ struct Engine : AudioProcessor
         c->onset=jmax(0,c->onset-int(c->rate*0.001));
         return c;
     }
-    void configure(Voice& v,const Clip& c,int index,double speed) const
+    void configure(Voice& v,const Clip& c,int index,double speed,float randomUnit=0.f) const
     {
         auto& p=players[index];
         int len=c.last-c.first;
         v.clip=&c;
-        v.pos=(p.trim?jmax(c.first,c.onset):c.first)+len*0.01*p.start;
+        double start=(p.trim?jmax(c.first,c.onset):c.first)+len*0.01*p.start;
+        int endInt=c.first+int(len*0.01*p.end);
+        double end=double(endInt);
+        if(p.randStart>0 && randomUnit>0)
+        {
+            double room=end-start-jmax(2.0,c.rate*0.001*float(p.envMs)*speed);
+            if(room>0)
+                start+=room*0.01*double(p.randStart)*double(jlimit(0.f,1.f,randomUnit));
+        }
+        v.pos=start;
         v.first=int(v.pos);
-        v.end=c.first+int(len*0.01*p.end);
+        v.end=endInt;
         v.step=c.rate/sr*speed;
         v.attack=float(sr*0.001*p.attack); v.fade=float(sr*0.001*p.release);
         v.clipIn=c.fadeIn; v.clipOut=c.fadeOut;
         v.bend=p.bend; v.time=float(sr*0.001*p.bendMs);
+        v.levEnv=p.fixedLevel?shooter::EnvSnapshot{}:p.levEnv.capture();
+        v.spdEnv=p.fixedSpeed?shooter::EnvSnapshot{}:p.spdEnv.capture();
+        v.envFrames=roundToInt(sr*.001*float(p.envMs));
+        v.envStart=start;
+        v.envLen=jmax(1.0,end-start);
     }
     void audition(std::shared_ptr<Clip> c,int index=-1)
     {
@@ -340,6 +428,7 @@ struct Engine : AudioProcessor
     {
         const ScopedLock lock(filesLock);
         auto tree=state.copyState();
+        if(sculptSession.isValid()) tree.appendChild(sculptSession.createCopy(),nullptr);
         tree.setProperty("title",title,nullptr);
         for(int i=0;i<4;i++) tree.setProperty(layer(i)+"Title",subTitles[i],nullptr);
         auto ir=resolveSample(irPath);
@@ -416,6 +505,8 @@ struct Engine : AudioProcessor
         }
         auto ir=resolveSample(t["ir"].toString());
         if(i==3 && ir!=File() && !ir.existsAsFile()) return false;
+        std::map<String,var> values;
+        for(auto row:t)if(row.hasProperty("value"))values[row["id"].toString()]=row["value"];
         const ScopedLock lock(filesLock);
         const ScopedLock audio(getCallbackLock());
         for(auto& v:voices) if(v.layer==i) v.active=false;
@@ -426,7 +517,8 @@ struct Engine : AudioProcessor
         {
             auto id=row["id"].toString();
             if(!belongsTo(i,id)) continue;
-            auto value=t.getChildWithProperty("id",id).getProperty("value",row["value"]);
+            auto found=values.find(id);
+            auto value=found==values.end()?row["value"]:found->second;
             auto param=state.getParameter(id);
             param->setValueNotifyingHost(param->convertTo0to1(float(value)));
         }
@@ -444,10 +536,12 @@ struct Engine : AudioProcessor
     {
         if(!t.hasType("Shooter02")) return;
         auto tree=defaults.createCopy();
+        std::map<String,ValueTree> params;
+        for(auto row:tree)params.emplace(row["id"].toString(),row);
         for(auto row:t)
         {
-            auto dest=tree.getChildWithProperty("id",row["id"]);
-            if(dest.isValid()) dest.setProperty("value",row["value"],nullptr);
+            auto dest=params.find(row["id"].toString());
+            if(dest!=params.end() && row.hasProperty("value")) dest->second.setProperty("value",row["value"],nullptr);
         }
         std::array<Bank,16> incoming;
         for(int i=0;i<16;i++) incoming[i]=readBank(t,i);
@@ -458,6 +552,8 @@ struct Engine : AudioProcessor
         previewBank=-1;
         banks.swap(incoming);
         state.replaceState(tree);
+        sculptSession=t.getChildWithName("Sculpt").createCopy();
+        ++sessionVersion;
         title=t.getProperty("title","Init").toString();
         for(int i=0;i<4;i++) subTitles[i]=t[layer(i)+"Title"].toString();
         setIR(resolveSample(t["ir"].toString()).getFullPathName());
@@ -500,6 +596,21 @@ struct Engine : AudioProcessor
                 v.step=MathConstants<double>::twoPi*s.hz*pitch/sr;
                 v.end=int(sr*0.001*s.length*(1.f-0.08f*drift));
                 v.bend=s.sweep; v.time=v.end*0.55f; v.fm=s.fm; v.ratio=s.ratio;
+                v.synth.pitchCurve=s.pitchCurve.capture();v.synth.ampCurve=s.ampCurve.capture();
+                if(i<2)v.synth.fmCurve=s.fmCurve.capture();
+                if(i==0)
+                {
+                    v.synth.setupOnset(int(s.synVoices+0.5f),s.synDetune,s.synSpread,s.synFMDecay);
+                    v.synth.wave=roundToInt(float(s.synWave));v.synth.modWave=roundToInt(float(s.synModWave));
+                    v.synth.am=s.synAM;v.synth.amRatio=s.synAMRatio;
+                    for(int k=0;k<v.synth.voices;k++)
+                    {
+                        v.synth.detune[k]*=std::exp2(s.oscPitch[k]/12.f);
+                        v.synth.panL[k]*=s.oscLevel[k];v.synth.panR[k]*=s.oscLevel[k];
+                    }
+                }
+                else if(i==1) v.synth.setupBody(int(s.synWave+0.5f),int(s.synModWave+0.5f),s.synAM,s.synAMRatio);
+                else v.synth.setupThump(int(s.synWave+0.5f),s.synDrive,s.synSub);
             }
             for(int j=i*4;j<i*4+4;j++)
             {
@@ -511,7 +622,8 @@ struct Engine : AudioProcessor
                 int len=c->data.getNumSamples();
                 if(!len || p.start>=p.end) continue;
                 auto& v=allocate(i,wait,vel*Decibels::decibelsToGain(p.level+vary()*p.gainVar));
-                configure(v,*c,j,p.speed*pitch*std::exp2(vary()*p.pitchVar/12.0));
+                float randomStart=p.randStart>0?random.nextFloat():0.f;
+                configure(v,*c,j,p.speed*pitch*std::exp2(vary()*p.pitchVar/12.0),randomStart);
                 if(repeats)
                 {
                     v.gain*=Decibels::decibelsToGain(0.85f*vary()+(i==3?1.2f*drift:0.f));
@@ -581,9 +693,10 @@ struct Engine : AudioProcessor
                 }
                 --countdown;
                 float mix[4][2]{};
-                float key=0;
                 for(auto& v:voices) if(v.active) v.render(mix[v.layer][0],mix[v.layer][1]);
                 for(int i=0;i<4;i++)
+                {
+                    sidechains.setSample(i,k,jmax(std::abs(mix[i][0]),std::abs(mix[i][1])));
                     for(int ch=0;ch<2;ch++)
                     {
                         auto& z=bass[i][ch];
@@ -597,7 +710,20 @@ struct Engine : AudioProcessor
                         else z=0;
                         auto& y=low[i][ch];
                         y+=cut[i]*(input-y);
-                        float x=(drive[i]?std::tanh(y*drive[i]):y)*gain[i][ch];
+                        channels[i].setSample(ch,k,drive[i]?std::tanh(y*drive[i]):y);
+                    }
+                }
+            }
+            for(int i=0;i<3;i++)rack.process(i,channels[i],count,sidechains);
+            for(int k=0;k<count;k++)
+            {
+                int t=base+k;
+                float key=0;
+                for(int i=0;i<4;i++)
+                {
+                    for(int ch=0;ch<2;ch++)
+                    {
+                        float x=channels[i].getSample(ch,k)*gain[i][ch];
                         if(i==1 || i==2) key=jmax(key,std::abs(x));
                         if(irReady) wet.addSample(ch,k,x*strips[i].send);
                         if(i==3)
@@ -608,26 +734,34 @@ struct Engine : AudioProcessor
                                 reduction+=(target-reduction)*(target>reduction?duckAttack:duckRelease);
                                 tailGain[k]=Decibels::decibelsToGain(-reduction);
                             }
-                            x*=tailGain[k];
+                            continue;
                         }
                         peak[i]=jmax(peak[i],std::abs(x));
                         if(bus[i]>=0) dst[bus[i]+ch][t]=x;
                         dst[ch][t]+=x;
                     }
+                }
             }
             if(irReady)
             {
                 auto block=dsp::AudioBlock<float>(wet).getSubBlock(0,count);
                 dsp::ProcessContextReplacing<float> context(block);
                 reverb.process(context);
-                for(int ch=0;ch<2;ch++)
-                    for(int k=0;k<count;k++)
-                    {
-                        float x=wet.getSample(ch,k)*gain[3][ch]*tailGain[k];
-                        dst[ch][base+k]+=x;
-                        if(bus[3]>=0) dst[bus[3]+ch][base+k]+=x;
-                    }
+                for(int ch=0;ch<2;ch++)channels[3].addFrom(ch,0,wet,ch,0,count);
             }
+            rack.process(3,channels[3],count,sidechains);
+            for(int k=0;k<count;k++)
+            {
+                for(int ch=0;ch<2;ch++)
+                {
+                    float x=channels[3].getSample(ch,k)*gain[3][ch]*tailGain[k];
+                    peak[3]=jmax(peak[3],std::abs(x));
+                    dst[ch][base+k]+=x;
+                    if(bus[3]>=0) dst[bus[3]+ch][base+k]=x;
+                }
+            }
+            AudioBuffer<float> sum(dst,2,base,count);
+            rack.process(4,sum,count,sidechains);
             base+=count;
         }
         for(int i=0;i<4;i++) meter[i]=jmax(peak[i],meter[i].load());
@@ -670,7 +804,8 @@ struct Preview : FilePreviewComponent
 
 String renderPatch(ValueTree patch,File folder,bool stems,int takes,double rate)
 {
-    Engine engine;
+    auto offline=std::make_unique<Engine>();
+    auto& engine=*offline;
     engine.restore(patch);
     for(auto& b:engine.banks)
         for(auto& c:b.clips)
@@ -709,7 +844,7 @@ String renderPatch(ValueTree patch,File folder,bool stems,int takes,double rate)
                std::none_of(engine.voices.begin(),engine.voices.end(),[](auto& v){return v.active;})) break;
             if(t+512>=rate*120) return "Export stopped at 120 seconds";
         }
-        engine.reverb.reset();
+        engine.reset();
     }
     return "Exported "+String(takes)+" take(s) to "+folder.getFileName();
 }
@@ -821,6 +956,8 @@ struct ConsoleSkin : LookAndFeel_V4
     }
 };
 
+#include "SculptView.h"
+
 struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDropTarget, Timer, ListBoxModel
 {
     Engine& e;
@@ -867,6 +1004,33 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
     int current=1,selected=0,version=-1,drag=-1,playlist=-1;
     float levels[4]{};
     String status;
+    std::unique_ptr<SculptView> sculptView;
+    std::unique_ptr<Component> rackView;
+    int workspace=0;
+    int lastSession=-1;
+    void switchView(int next)
+    {
+        e.audition({});
+        workspace=next;
+        if(next==1 && (!sculptView || lastSession!=e.sessionVersion))
+        {
+            lastSession=e.sessionVersion;
+            sculptView=std::make_unique<SculptView>(e,[this]{lastSession=e.sessionVersion;switchView(0);},
+                [this]{return 4*current+selected;},[this]{return displayed[4*current+selected];});
+            addChildComponent(*sculptView);sculptView->setBounds(260,37,1180,731);
+            sculptView->reopen();
+        }
+        if(next==2 && !rackView)
+        {
+            rackView=e.rack.editor();
+            addChildComponent(*rackView);rackView->setBounds(0,37,1440,730);
+        }
+        if(sculptView)sculptView->setVisible(next==1);
+        if(rackView)rackView->setVisible(next==2);
+        if(next==1)sculptView->toFront(false);
+        if(next==2)rackView->toFront(false);
+        version=-1;
+    }
     const Colour bg{0xff292d36},card{0xff343945},dim{0xffb4bbca},ink{0xfff0f3f8},dark{0xff191c23};
     Panel(Engine& engine):e(engine),preview(engine)
     {
@@ -1008,7 +1172,7 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
     {
         e.audition({});
         auto p=d.localPosition;
-        if(p.x>=260 && p.x<876) filesDropped({d.description.toString()},p.x,p.y);
+        if(p.x>=260 && (workspace==1 || p.x<876)) filesDropped({d.description.toString()},p.x,p.y);
     }
     void listBoxItemClicked(int row,const MouseEvent&) override
     {
@@ -1018,7 +1182,9 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
     void insertRow(int row)
     {
         e.audition({});
-        if(row>=0 && row<filtered.size()) add(current*4+selected,{filtered[row]});
+        if(row<0 || row>=filtered.size())return;
+        if(workspace==1) sculptView->read(filtered[row]);
+        else if(workspace==0) add(current*4+selected,{filtered[row]});
     }
     void refresh()
     {
@@ -1356,7 +1522,7 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
         button(matchAll?"MATCH ALL":"MATCH ANY",9,345,116,24,[this]{matchAll=!matchAll;filter();version=-1;});
         button("CLEAR FILTERS",131,345,118,24,[this]{activeTags.clear();search.clear();matchAll=true;filter();version=-1;});
         button("STOP",9,733,66,26,[this]{e.audition({});});
-        button("ADD TO BANK "+String(selected+1),82,733,167,26,[this]{insertRow(samples.getSelectedRow());});
+        button(workspace==1?String("LOAD IN SCULPT"):"ADD TO BANK "+String(selected+1),82,733,167,26,[this]{insertRow(samples.getSelectedRow());});
         button("BURST",1326,115,93,26,{},"Burst");
         dial("RPM","FIRE RATE",1329,147,86,dim,63);
         dial("Jitter","JITTER",1241,168,67,dim,42);
@@ -1463,9 +1629,12 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
             dial(k+"Level","LEVEL",704,y+3,84,colour,72);
         }
         button(edit?(current==3?"REVERB":"SYNTH"):"CHANNEL",766,48,96,26,[this]{edit=!edit;version=-1;});
-        StringArray keys{"PitchVar","GainVar","Start","End","Attack","Release","Bend","BendMs"};
-        StringArray labels{"VAR st","VAR dB","IN %","OUT %","FADE IN","FADE OUT","BEND st","TIME ms"};
-        for(int n=0;n<8;n++) dial(bank(current*4+selected)+keys[n],labels[n],885+68*n,617,68,colour,60);
+        button("EDIT ENVELOPES",1314,584,118,20,[this]{
+            CallOutBox::launchAsynchronously(std::make_unique<shooter::BankEnvelopeEditor>(
+                e.state,current*4+selected,
+                names[current].toUpperCase()+"  /  BANK "+String(selected+1)+"   LEVEL & SPEED ENVELOPES",
+                accents[current]),Rectangle<int>(1314,584,118,20),this);
+        })->setTooltip("Edit multipoint Level and Speed envelopes, bank variation and random start");
         auto l=layer(current);
         if(edit)
         {
@@ -1479,24 +1648,48 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
         {
             StringArray synth{"Synth","Hz","Sweep","Length","FM","Ratio"};
             StringArray titles{"GAIN","BASE Hz","SWEEP","DECAY ms","FM","RATIO"};
-            int xs[]{777,266,342,777,266,342},ys[]{676,598,598,598,676,676};
+            int xs[]{777,266,342,777,266,342},ys[]{681,604,604,604,681,681};
             for(int n=0;n<6;n++) dial(l+synth[n],titles[n],xs[n],ys[n],77,colour,55);
+            button("EDIT SYNTH",756,582,114,20,[this,colour]{
+                CallOutBox::launchAsynchronously(std::make_unique<shooter::SynthEditor>(e.state,current,colour),
+                    Rectangle<int>(756,582,114,20),this);
+            })->setTooltip("Edit the specialized "+names[current]+" synth");
         }
         else
         {
             button("LOAD IR",452,690,105,30,[this]{choose(-2);});
             button("CLEAR",566,690,94,30,[this]{e.setIR({});});
         }
+        button(workspace==1?"SHOOTER":"SCULPT",930,5,80,26,[this]{switchView(workspace==1?0:1);})
+            ->setColour(TextButton::buttonColourId,accents[1].darker(.32f));
+        button(workspace==2?"BACK":"FX",1014,5,55,26,[this]{switchView(workspace==2?0:2);});
+        if(workspace==1)
+        {
+            sculptView->toFront(false);
+            presets.setEnabled(false);
+            for(auto w:widgets) if(w->getY()<37 && (w->getX()<930 || w->getX()>1069))w->setEnabled(false);
+        }
+        else presets.setEnabled(true);
+        if(workspace==2)rackView->toFront(false);
+        for(auto w:widgets)if(w->getY()>=37 && (workspace==2 || (workspace==1 && w->getX()>=260)))w->setVisible(false);
+        fire.setVisible(workspace!=1);
+        if(workspace==2){fire.setBounds(734,49,60,30);fire.toFront(false);}
+        else fire.setBounds(1338,47,70,62);
+        subPresets.setVisible(workspace==0);
+        samples.setVisible(workspace!=2);
+        search.setVisible(workspace!=2);
         if(playlist>=0) showPlaylist(playlist);
         repaint();
     }
     void timerCallback() override
     {
+        if(workspace==1 && lastSession!=e.sessionVersion)switchView(1);
         if(version!=e.revision.load())
         {
             const ScopedLock l(e.filesLock);
             version=e.revision; refresh(); rebuild();
         }
+        if(workspace!=0)return;
         for(int i=0;i<4;i++)
         {
             levels[i]=jmax(levels[i]*0.89f,e.meter[i].exchange(0));
@@ -1529,8 +1722,9 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
         centre("S K I I",1352,0,83,37,ink,18);
         int missing=0;
         for(auto& b:e.banks) for(auto& c:b.clips) if(!c->data.getNumSamples()) ++missing;
-        text(missing?String(missing)+" missing samples":status.isEmpty()?String(filtered.size())+" SAMPLES":status,
+        text(missing?String(missing)+" missing samples":status.isEmpty()?String("v")+JucePlugin_VersionString:status,
             147,0,240,37,missing?accents[2]:dim,13);
+        if(workspace!=0)return;
         panel(891,48,417,123,dark);
         for(int n=0;n<10;n++)
         {
@@ -1621,39 +1815,63 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
         g.setColour(dark);g.fillRect(1349,302,12,103);
         int h=jlimit(0,103,int(103+(Decibels::gainToDecibels(maxLevel)+float(e.master))*1.9f));
         g.setColour(dim);g.fillRect(1350,405-h,10,h);
-        centre(names[current].toUpperCase()+"    /    BANK "+String(selected+1)+"    /    ENVELOPE & VARIATION",878,587,559,26,ink,13);
+        centre(names[current].toUpperCase()+"    /    BANK "+String(selected+1)+"    /    ENVELOPES",878,587,428,26,ink,13);
         int slot=current*4+selected;
-        auto& b=e.banks[slot];
-        auto& player=e.players[slot];
-        panel(900,703,516,48,dark);
-        if(b.clips.empty()) centre("Select a waveform to edit its bank",900,703,516,48,dim,13);
-        else
+        auto& envPlayer=e.players[slot];
+        for(int lane=0;lane<2;lane++)
         {
-            auto& clip=shown(slot);
-            Voice v;
-            e.configure(v,clip,slot,player.speed);
-            int len=jmax(1,clip.data.getNumSamples());
-            float start=float(v.pos/len),end=float(v.end)/len;
-            if(end>start && clip.rate>0)
+            bool speed=lane==1;
+            auto env=(speed?envPlayer.spdEnv:envPlayer.levEnv).capture();
+            bool bypass=speed?envPlayer.fixedSpeed>0:envPlayer.fixedLevel>0;
+            int rx=940,ry=speed?681:613,rw=484,rh=54;
+            text(speed?"SPEED":"LEVEL",884,ry+7,52,16,ink,12);
+            text(bypass?"FIXED":speed?"0.25-4x":"gain",884,ry+25,52,14,dim,10);
+            panel(rx,ry,rw,rh,Colour(0xff20242c));
+            g.setColour(card);
+            for(int i=1;i<4;i++)
             {
-                wave(clip,904,727,508,21,accents[current].withAlpha(0.65f),start,end);
-                double ms=(end-start)*clip.data.getNumSamples()*1000/clip.rate/player.speed;
-                float a=float(player.attack/ms),r=float(player.release/ms);
-                Path env;
-                for(int k=0;k<=508;k++)
-                {
-                    float t=k/508.f;
-                    float gain=jmin(1.f,a>0?t/a:1.f,(1.f-t)/r);
-                    if(clip.fadeIn) gain*=jmin(1.f,t*(v.end-v.first)/clip.fadeIn);
-                    if(clip.fadeOut) gain*=jmin(1.f,(1-t)*(v.end-v.first)/clip.fadeOut);
-                    if(!k) env.startNewSubPath(904,746-38*gain);
-                    else env.lineTo(904.f+k,746-38*gain);
-                }
-                g.setColour(ink);g.strokePath(env,PathStrokeType(1.3f));
+                g.drawVerticalLine(rx+i*rw/4,float(ry+1),float(ry+rh-1));
+                g.drawHorizontalLine(ry+i*rh/4,float(rx+1),float(rx+rw-1));
             }
-            else centre("IN must precede OUT",900,703,516,48,accents[2],13);
+            if(speed)
+            {
+                int oneY=ry+roundToInt(float(rh)*(1.f-shooter::speedValueToNorm(1.f)));
+                g.setColour(dim.withAlpha(0.4f));
+                g.drawHorizontalLine(oneY,float(rx+1),float(rx+rw-1));
+            }
+            Path line,fill;
+            for(int px=0;px<=rw;px++)
+            {
+                float u=float(px)/float(rw);
+                float v=env.eval(u);
+                float n=speed?shooter::speedValueToNorm(v):jlimit(0.f,1.f,v);
+                float py=float(ry+rh)-1.f-float(rh-2)*n;
+                float fx=float(rx+px);
+                if(!px){line.startNewSubPath(fx,py);fill.startNewSubPath(fx,float(ry+rh-1));fill.lineTo(fx,py);}
+                else {line.lineTo(fx,py);fill.lineTo(fx,py);}
+            }
+            fill.lineTo(float(rx+rw),float(ry+rh-1));fill.closeSubPath();
+            Colour curve=bypass?dim.withAlpha(.4f):speed?Colour(0xffb0d7ec):accents[current];
+            g.setColour(curve.withAlpha(0.14f));g.fillPath(fill);
+            g.setColour(curve);g.strokePath(line,PathStrokeType(1.6f));
+            for(int k=0;k<shooter::envPoints;k++)
+            {
+                float n=speed?shooter::speedValueToNorm(env.v[k]):jlimit(0.f,1.f,env.v[k]);
+                float x=float(rx)+float(rw)*env.t[k];
+                float y=float(ry+rh)-1.f-float(rh-2)*n;
+                g.setColour(dark);g.fillEllipse(x-2.5f,y-2.5f,5.f,5.f);
+                g.setColour(curve);g.drawEllipse(x-2.5f,y-2.5f,5.f,5.f,1.2f);
+            }
+            if(speed)
+            {
+                g.setColour(dim.withAlpha(0.75f));g.setFont(FontOptions(10.f,Font::bold));
+                g.drawText("0%",rx,ry+rh+3,40,13,Justification::centredLeft);
+                g.drawText("50%",rx+rw/2-20,ry+rh+3,40,13,Justification::centred);
+                g.drawText(envPlayer.envMs>0?String(int(envPlayer.envMs))+" ms":String("100%"),rx+rw-85,ry+rh+3,85,13,Justification::centredRight);
+            }
         }
-        centre(edit?"CHANNEL":current==3?"CONVOLUTION":current==2?"SUB SYNTH":"FM SYNTH",264,582,610,23,ink,13);
+        centre(edit?"CHANNEL":current==3?"CONVOLUTION":current==0?"ONSET FM  /  4 VOICES"
+            :current==1?"BODY FM  /  PITCH FM + AMP AM + WAVES":"THUMP SUB",264,582,485,23,ink,13);
         if(edit) return;
         if(current==3) centre(e.irPath.isEmpty()?"Drop an impulse response here":File(e.irPath).getFileName(),275,628,590,40,dim,15);
         else for(int i=0;i<2;i++)
@@ -1751,6 +1969,7 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
     bool isInterestedInFileDrag(const StringArray&) override {return true;}
     void filesDropped(const StringArray& files,int,int y) override
     {
+        if(workspace==2)return;
         Array<File> list;
         for(auto& path:files)
         {
@@ -1758,6 +1977,7 @@ struct Panel : Component, FileDragAndDropTarget, DragAndDropContainer, DragAndDr
             if(f.isDirectory()) list.addArray(f.findChildFiles(File::findFiles,false,"*.wav;*.aif;*.flac"));
             else list.add(f);
         }
+        if(workspace==1){if(!list.isEmpty())sculptView->read(list[0]);return;}
         if(current==3 && y>=579 && !list.isEmpty()) e.setIR(list[0].getFullPathName());
         else add(current*4+(y>=bankTop && y<bankTop+4*bankHeight?(y-bankTop)/bankHeight:selected),list);
     }

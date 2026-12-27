@@ -8,10 +8,16 @@ juce_add_plugin(Shooter02 PRODUCT_NAME "Shooter 02" COMPANY_NAME SKII PLUGIN_MAN
 target_compile_features(Shooter02 PRIVATE cxx_std_20)
 target_compile_definitions(Shooter02 PUBLIC JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0)
 target_link_libraries(Shooter02 PRIVATE juce::juce_audio_utils juce::juce_dsp juce::juce_cryptography PUBLIC juce::juce_recommended_config_flags)
-target_sources(Shooter02 PRIVATE Plugin.cpp)
+target_sources(Shooter02 PRIVATE Plugin.cpp Dsp.cpp)
 
 add_executable(Shooter02_WwiseTest EXCLUDE_FROM_ALL WwiseTest.cpp)
 target_compile_features(Shooter02_WwiseTest PRIVATE cxx_std_20)
 target_include_directories(Shooter02_WwiseTest PRIVATE "$<TARGET_PROPERTY:Shooter02,INCLUDE_DIRECTORIES>")
 target_compile_definitions(Shooter02_WwiseTest PRIVATE JUCE_STANDALONE_APPLICATION=1)
 target_link_libraries(Shooter02_WwiseTest PRIVATE Shooter02)
+
+add_executable(Shooter02_AudioTest EXCLUDE_FROM_ALL AudioTest.cpp)
+target_compile_features(Shooter02_AudioTest PRIVATE cxx_std_20)
+target_include_directories(Shooter02_AudioTest PRIVATE "$<TARGET_PROPERTY:Shooter02,INCLUDE_DIRECTORIES>")
+target_compile_definitions(Shooter02_AudioTest PRIVATE JUCE_STANDALONE_APPLICATION=1)
+target_link_libraries(Shooter02_AudioTest PRIVATE Shooter02)
